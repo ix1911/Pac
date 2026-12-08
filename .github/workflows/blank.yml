@@ -1,5 +1,5 @@
 # =============================================================================
-# Clash Rules -> 双模式 PAC 自动构建工作流（单文件自包含版）
+# Clash Rules -> 双模式 PAC 自动构建与发布工作流（单文件自包含 / Node 24 原生）
 # -----------------------------------------------------------------------------
 # 上游仓库: https://github.com/Loyalsoldier/clash-rules
 # 定时策略: 每日北京时间 / 台北时间 (UTC+8) 07:00 自动执行 -> UTC 23:00
@@ -12,11 +12,9 @@
 #   - 数据源: lancidr.txt + direct.txt + cncidr.txt
 #   - 策略  : 命中以上 3 份规则（域名或 IPv4/IPv6 CIDR）均走直连 (DIRECT)，其余走代理 (PROXY)
 # -----------------------------------------------------------------------------
-# 部署方式:
-#   1. 将本文件放入仓库路径: .github/workflows/update-pac.yml
-#   2. 仓库 Settings -> Actions -> General -> Workflow permissions 勾选 Read and write permissions
-#   3. 可选: 在 Settings -> Secrets and variables -> Actions -> Variables 中设置 PAC_PROXY 等变量
-#   4. 进入 Actions 页面点击 "Run workflow" 即可完成首次构建
+# 产物发布渠道（默认同时生效）:
+#   1. 仓库目录: dist/proxy.pac 与 dist/direct.pac（支持 Raw 与 jsDelivr CDN）
+#   2. GitHub Releases: 固定标签 latest，附带 proxy.pac / direct.pac 及动态统计报告
 # =============================================================================
 
 name: Update PAC from clash-rules
@@ -42,7 +40,7 @@ on:
           - 'false'
           - 'true'
       force_update:
-        description: '强制重新生成（即使规则与配置哈希无变化）'
+        description: '强制重新生成并重新发布 Release（即使规则哈希无变化）'
         required: false
         default: false
         type: boolean
@@ -88,27 +86,29 @@ env:
   # 是否对未命中 direct.txt 的域名调用 dnsResolve(host) 解析 IP 后再匹配 lancidr + cncidr
   #   false (默认推荐): 零 DNS 泄漏、零同步阻塞卡顿，对所有直接 IPv4/IPv6 访问实时匹配 CIDR
   #   true            : 未命中 direct.txt 的域名会触发本地 DNS 解析并匹配 lancidr + cncidr
-  #                     注意：在严格防 DNS 泄漏或被污染网络环境中可能导致解析延迟或 DNS 泄漏
   ENABLE_DNS_RESOLVE_FOR_CIDR: ${{ inputs.enable_dns_resolve || vars.ENABLE_DNS_RESOLVE_FOR_CIDR || 'false' }}
 
   # ---------- 可选自定义追加规则（逗号分隔，支持 +.domain.com 或精确域名） ----------
   EXTRA_PROXY_DOMAINS: ${{ vars.EXTRA_PROXY_DOMAINS || '' }}
   EXTRA_DIRECT_DOMAINS: ${{ vars.EXTRA_DIRECT_DOMAINS || '' }}
 
-  # ---------- 产物输出路径 ----------
+  # ---------- 产物输出与发布配置 ----------
   OUTPUT_DIR: 'dist'
   PROXY_PAC_NAME: 'proxy.pac'
   DIRECT_PAC_NAME: 'direct.pac'
+
+  # 是否同步发布/更新 GitHub Release（使用固定标签，下载链接永久不变）
+  PUBLISH_RELEASE: 'true'
+  RELEASE_TAG: 'latest'
+
+  # 提交更新后是否自动请求 jsDelivr Purge API 刷新 CDN 缓存
+  PURGE_JSDELIVR: 'true'
 
   # ---------- 安全熔断阈值（防止上游异常返回空页/错误页覆盖现有 PAC） ----------
   MIN_PROXY_RULES: '100'
   MIN_DIRECT_RULES: '100'
   MIN_LANCIDR_RULES: '5'
   MIN_CNCIDR_RULES: '100'
-
-  # ---------- CDN 缓存刷新 ----------
-  # 提交更新后自动请求 jsDelivr Purge API 刷新两份 PAC 的 CDN 缓存
-  PURGE_JSDELIVR: 'true'
 
 jobs:
   build-pac:
@@ -117,19 +117,16 @@ jobs:
 
     steps:
       - name: 检出仓库代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 1
-
-      - name: 初始化 Python 环境
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
 
       - name: 拉取上游规则并生成 proxy.pac 与 direct.pac
         env:
           FORCE_UPDATE: ${{ inputs.force_update || false }}
+          REPORT_FILE: '/tmp/pac_build_report.md'
         run: |
+          python3 --version
           python3 - << 'PYEOF'
           import datetime
           import hashlib
@@ -144,7 +141,7 @@ jobs:
           from pathlib import Path
           from typing import Dict, List, Optional, Set, Tuple
 
-          USER_AGENT = "clash-rules-pac-workflow/2.0 (+https://github.com/Loyalsoldier/clash-rules)"
+          USER_AGENT = "clash-rules-pac-workflow/2.1 (+https://github.com/Loyalsoldier/clash-rules)"
           DOMAIN_VALID_RE = re.compile(
               r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$"
           )
@@ -358,8 +355,6 @@ jobs:
               return "".join(reversed(out))
 
           def encode_v4_ranges(merged: List[Tuple[int, int]]) -> str:
-              # 差分 + 长度 Base36 编码：体积最小、ES3 解析极快
-              # 格式: "<delta_from_prev_end>:<range_span> ..."
               parts = []
               prev_end = 0
               for idx, (s, e) in enumerate(merged):
@@ -370,7 +365,6 @@ jobs:
               return " ".join(parts)
 
           def encode_v6_ranges(merged: List[Tuple[int, int]]) -> str:
-              # 32 位定长小写十六进制区间（字典序严格等价于 128 位无符号整数比较，ES3/ES5 零 BigInt 依赖）
               return " ".join(f"{s:032x}:{e:032x}" for s, e in merged)
 
           def read_existing_hash(path: Path) -> Optional[str]:
@@ -797,8 +791,10 @@ jobs:
               force_update = env_bool("FORCE_UPDATE", False)
 
               out_dir = Path(os.environ.get("OUTPUT_DIR", "dist").strip())
-              proxy_pac_path = out_dir / os.environ.get("PROXY_PAC_NAME", "proxy.pac").strip()
-              direct_pac_path = out_dir / os.environ.get("DIRECT_PAC_NAME", "direct.pac").strip()
+              proxy_name = os.environ.get("PROXY_PAC_NAME", "proxy.pac").strip()
+              direct_name = os.environ.get("DIRECT_PAC_NAME", "direct.pac").strip()
+              proxy_pac_path = out_dir / proxy_name
+              direct_pac_path = out_dir / direct_name
 
               min_proxy = int(os.environ.get("MIN_PROXY_RULES", "100"))
               min_direct = int(os.environ.get("MIN_DIRECT_RULES", "100"))
@@ -913,22 +909,38 @@ jobs:
                       ),
                   )
 
-              # -------------------- 输出构建汇总报告 --------------------
+              # -------------------- 生成构建报告（供 Summary 与 Release 说明复用） --------------------
               p_kb = round(proxy_pac_path.stat().st_size / 1024.0, 2)
               d_kb = round(direct_pac_path.stat().st_size / 1024.0, 2)
+              repo = os.environ.get("GITHUB_REPOSITORY", "<owner>/<repo>")
+              branch = os.environ.get("GITHUB_REF_NAME", "main")
+              rel_tag = os.environ.get("RELEASE_TAG", "latest")
+
               summary_lines = [
-                  "### PAC 构建报告",
+                  f"### PAC 自动构建报告（{now_utc8}）",
                   "",
                   "| 任务 | 输出文件 | 分流逻辑 | 域名规则（原 → 优） | IP CIDR（原 → 合并） | 文件体积 | 哈希 | 状态 |",
                   "| :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |",
-                  f"| 任务一 | `{proxy_pac_path}` | 命中代理 / 其余直连 | {proxy_raw_cnt} → {proxy_final_cnt}（裁剪 {proxy_pruned}） | - | {p_kb} KB | `{proxy_hash[:12]}` | {'已更新' if proxy_changed else '无变化'} |",
-                  f"| 任务二 | `{direct_pac_path}` | 3 份规则直连 / 其余代理 | {direct_raw_cnt} → {direct_final_cnt}（裁剪 {direct_pruned}） | LAN {lan_raw_cnt} + CN {cn_raw_cnt} → v4:{len(merged_v4)} / v6:{len(merged_v6)} | {d_kb} KB | `{direct_hash[:12]}` | {'已更新' if direct_changed else '无变化'} |",
+                  f"| 任务一 | `{proxy_name}` | 命中代理 / 其余直连 | {proxy_raw_cnt} → {proxy_final_cnt}（裁剪 {proxy_pruned}） | - | {p_kb} KB | `{proxy_hash[:12]}` | {'已更新' if proxy_changed else '无变化'} |",
+                  f"| 任务二 | `{direct_name}` | 3 份规则直连 / 其余代理 | {direct_raw_cnt} → {direct_final_cnt}（裁剪 {direct_pruned}） | LAN {lan_raw_cnt} + CN {cn_raw_cnt} → v4:{len(merged_v4)} / v6:{len(merged_v6)} | {d_kb} KB | `{direct_hash[:12]}` | {'已更新' if direct_changed else '无变化'} |",
                   "",
+                  f"- **上游仓库**: [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)",
                   f"- **代理返回值 (`PAC_PROXY`)**: `{pac_proxy}`",
                   f"- **`direct.pac` 本地主机名直连**: `{bypass_local_hostnames}` | **`dnsResolve` 匹配 CIDR**: `{enable_dns_resolve}`",
+                  "",
+                  "#### 订阅地址",
+                  f"- **Release 直链 (`proxy.pac`)**: `https://github.com/{repo}/releases/download/{rel_tag}/{proxy_name}`",
+                  f"- **Release 直链 (`direct.pac`)**: `https://github.com/{repo}/releases/download/{rel_tag}/{direct_name}`",
+                  f"- **jsDelivr CDN (`proxy.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{out_dir.as_posix()}/{proxy_name}`",
+                  f"- **jsDelivr CDN (`direct.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{out_dir.as_posix()}/{direct_name}`",
               ]
               report = "\n".join(summary_lines)
               print(report)
+
+              report_file = os.environ.get("REPORT_FILE")
+              if report_file:
+                  Path(report_file).write_text(report + "\n", encoding="utf-8")
+
               summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary_file:
                   with open(summary_file, "a", encoding="utf-8") as f:
@@ -992,11 +1004,9 @@ jobs:
 
           // 任务二：direct.pac 校验（lancidr + direct + cncidr 均直连，其余走代理）
           check("direct.pac", directCtx, [
-              // direct.txt 命中 -> 直连
               ["baidu.com", D],
               ["www.baidu.com", D],
               ["qq.com", D],
-              // lancidr.txt 命中 -> 直连（IPv4 & IPv6 & IPv4-mapped）
               ["127.0.0.1", D],
               ["10.0.0.1", D],
               ["172.16.0.1", D],
@@ -1006,10 +1016,8 @@ jobs:
               ["[fe80::1%eth0]", D],
               ["[fd00::1]", D],
               ["[::ffff:192.168.9.1]", D],
-              // cncidr.txt 命中 -> 直连（常见中国大陆公网 IP：阿里云 DNS / 114 DNS）
               ["223.5.5.5", D],
               ["114.114.114.114", D],
-              // 未命中 -> 代理（境外 IP 与未列入直连表的域名）
               ["8.8.8.8", P],
               ["1.1.1.1", P],
               ["[::ffff:8.8.8.8]", P],
@@ -1018,13 +1026,13 @@ jobs:
           ]);
           JSEOF
 
-      - name: 检测产物变更并提交推送
+      - name: 检测产物变更并推送到仓库 dist 目录
         id: git_commit
         run: |
           git add "${OUTPUT_DIR}/${PROXY_PAC_NAME}" "${OUTPUT_DIR}/${DIRECT_PAC_NAME}"
           if git diff --cached --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "两份 PAC 内容均无实质变化，跳过本次提交。"
+            echo "dist 目录下两份 PAC 内容无实质变化，跳过代码提交。"
             exit 0
           fi
 
@@ -1036,6 +1044,47 @@ jobs:
           git push
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 发布或更新 GitHub Release（内置 gh CLI，零 Node 弃用警告）
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANGED: ${{ steps.git_commit.outputs.changed }}
+          FORCE_UPDATE: ${{ inputs.force_update || false }}
+          REPORT_FILE: '/tmp/pac_build_report.md'
+        run: |
+          TAG="${RELEASE_TAG}"
+          PROXY_FILE="${OUTPUT_DIR}/${PROXY_PAC_NAME}"
+          DIRECT_FILE="${OUTPUT_DIR}/${DIRECT_PAC_NAME}"
+          TIMESTAMP=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S UTC+8')
+          TITLE="PAC Rules (${TIMESTAMP})"
+
+          RELEASE_EXISTS="false"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          fi
+
+          if [ "${RELEASE_EXISTS}" = "true" ] && [ "${CHANGED}" != "true" ] && [ "${FORCE_UPDATE}" != "true" ]; then
+            echo "Release (${TAG}) 已存在且本次规则无变化，跳过重复发布。"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "${TAG}"
+          git push -f origin "refs/tags/${TAG}"
+
+          if [ "${RELEASE_EXISTS}" = "true" ]; then
+            gh release upload "${TAG}" "${PROXY_FILE}" "${DIRECT_FILE}" --clobber
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file "${REPORT_FILE}" --latest
+            echo "已更新现有 Release: ${TAG}"
+          else
+            gh release create "${TAG}" "${PROXY_FILE}" "${DIRECT_FILE}" \
+              --title "${TITLE}" \
+              --notes-file "${REPORT_FILE}" \
+              --latest
+            echo "已创建新 Release: ${TAG}"
+          fi
 
       - name: 刷新 jsDelivr CDN 缓存（可选）
         if: steps.git_commit.outputs.changed == 'true' && env.PURGE_JSDELIVR == 'true'
