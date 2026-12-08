@@ -1,44 +1,105 @@
 # =============================================================================
-# Clash Rules -> 双模式 PAC 自动构建与发布工作流（单文件自包含 / Node 24 原生）
+# Clash Rules -> 双模式 PAC 自动构建与发布工作流（参数前置 / Node 24 原生）
 # -----------------------------------------------------------------------------
-# 上游仓库: https://github.com/Loyalsoldier/clash-rules
-# 定时策略: 每日北京时间 / 台北时间 (UTC+8) 07:00 自动执行 -> UTC 23:00
-# -----------------------------------------------------------------------------
-# 任务一 (dist/proxy.pac):
-#   - 数据源: proxy.txt
-#   - 策略  : 命中走代理 (PROXY)，其余直连 (DIRECT)
-#
-# 任务二 (dist/direct.pac):
-#   - 数据源: lancidr.txt + direct.txt + cncidr.txt
-#   - 策略  : 命中以上 3 份规则（域名或 IPv4/IPv6 CIDR）均走直连 (DIRECT)，其余走代理 (PROXY)
-# -----------------------------------------------------------------------------
-# 产物发布渠道（默认同时生效）:
-#   1. 仓库目录: dist/proxy.pac 与 dist/direct.pac（支持 Raw 与 jsDelivr CDN）
-#   2. GitHub Releases: 固定标签 latest，附带 proxy.pac / direct.pac 及动态统计报告
+# 任务一 (dist/proxy.pac) : proxy.txt 命中走代理，其余直连
+# 任务二 (dist/direct.pac): lancidr.txt + direct.txt + cncidr.txt 均直连，其余走代理
+# 定时执行: 每日 UTC+8 07:00（UTC 23:00）
 # =============================================================================
 
 name: Update PAC from clash-rules
 
+# =============================================================================
+# 【最顶部参数配置区】直接修改下方单引号内的默认值即可（无需改动后面任何代码）
+# 优先级: 手动 Run workflow 输入 > 仓库 Settings/Variables 变量 > 下方默认值
+# =============================================================================
+env:
+  # ---------- 1. 代理核心参数（最常用，按需修改这 4 行） ----------
+  # 代理协议: PROXY (HTTP代理，最通用) / SOCKS5 / SOCKS / HTTPS
+  PROXY_TYPE:     ${{ inputs.proxy_type     || vars.PROXY_TYPE     || 'PROXY' }}
+  # 代理地址: 本机填 127.0.0.1，局域网网关/软路由填如 192.168.9.1（支持 IPv4 / IPv6 / 域名）
+  PROXY_HOST:     ${{ inputs.proxy_host     || vars.PROXY_HOST     || '127.0.0.1' }}
+  # 代理端口: 1~65535（常见如 7890 / 7897 / 10808）
+  PROXY_PORT:     ${{ inputs.proxy_port     || vars.PROXY_PORT     || '7890' }}
+  # 断线回退: 留空 '' = 严格不回退(Fail-Closed)；填 'DIRECT' = 代理断开时回退直连；
+  #           也可填备用代理，如 'PROXY 127.0.0.1:7890'（适合主用 SOCKS5 回退 HTTP）
+  PROXY_FALLBACK: ${{ inputs.proxy_fallback || vars.PROXY_FALLBACK || '' }}
+
+  # 高级完整覆盖（留空则自动按上方 4 项拼装；若填写完整串则直接覆盖，兼容旧变量 PAC_PROXY）
+  PAC_PROXY_RAW:  ${{ inputs.pac_proxy_raw  || vars.PAC_PROXY_RAW  || vars.PAC_PROXY || '' }}
+  PAC_DIRECT:     'DIRECT'
+
+  # ---------- 2. 任务二 (direct.pac) 分流开关 ----------
+  # 是否放行纯主机名（localhost、nas）及 .local/.lan/.home.arpa 等内网后缀（建议保持 true）
+  BYPASS_LOCAL_HOSTNAMES:      ${{ vars.BYPASS_LOCAL_HOSTNAMES      || 'true' }}
+  # 是否对未命中 direct.txt 的域名调用 dnsResolve 解析 IP 后匹配 lancidr + cncidr
+  #   false (默认推荐): 零 DNS 泄漏、零浏览器卡顿，直接 IPv4/IPv6 访问实时匹配 CIDR
+  #   true            : 未命中 direct.txt 的域名会触发本地 DNS 解析再匹配 CIDR
+  ENABLE_DNS_RESOLVE_FOR_CIDR: ${{ inputs.enable_dns_resolve || vars.ENABLE_DNS_RESOLVE_FOR_CIDR || 'false' }}
+
+  # ---------- 3. 可选自定义追加域名（逗号分隔，支持 +.domain.com 或精确域名） ----------
+  EXTRA_PROXY_DOMAINS:  ${{ vars.EXTRA_PROXY_DOMAINS  || '' }}
+  EXTRA_DIRECT_DOMAINS: ${{ vars.EXTRA_DIRECT_DOMAINS || '' }}
+
+  # ---------- 4. 输出与发布开关 ----------
+  OUTPUT_DIR:      'dist'
+  PROXY_PAC_NAME:  'proxy.pac'
+  DIRECT_PAC_NAME: 'direct.pac'
+  PUBLISH_RELEASE: 'true'      # 同步发布/更新 GitHub Release
+  RELEASE_TAG:     'latest'    # 固定 Release 标签（下载直链永久不变）
+  PURGE_JSDELIVR:  'true'      # 提交后自动刷新 jsDelivr CDN 缓存
+
+  # ---------- 5. 上游规则源（主源 + jsDelivr 备用镜像） ----------
+  UPSTREAM_PROXY_URL:   'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt'
+  FALLBACK_PROXY_URL:   'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt'
+  UPSTREAM_DIRECT_URL:  'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt'
+  FALLBACK_DIRECT_URL:  'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt'
+  UPSTREAM_LANCIDR_URL: 'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/lancidr.txt'
+  FALLBACK_LANCIDR_URL: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/lancidr.txt'
+  UPSTREAM_CNCIDR_URL:  'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/cncidr.txt'
+  FALLBACK_CNCIDR_URL:  'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt'
+
+  # ---------- 6. 安全熔断阈值（防止上游异常返回空页覆盖现有 PAC） ----------
+  MIN_PROXY_RULES:   '100'
+  MIN_DIRECT_RULES:  '100'
+  MIN_LANCIDR_RULES: '5'
+  MIN_CNCIDR_RULES:  '100'
+
 on:
   schedule:
-    # UTC 23:00 = UTC+8 次日 07:00（GitHub Actions cron 固定使用 UTC 时区）
+    # UTC 23:00 = UTC+8 次日 07:00
     - cron: '0 23 * * *'
   workflow_dispatch:
     inputs:
-      pac_proxy:
-        description: '临时覆盖代理地址（留空则读取仓库变量 PAC_PROXY 或默认值）'
+      proxy_type:
+        description: '临时覆盖代理协议（PROXY / SOCKS5 / SOCKS / HTTPS，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      proxy_host:
+        description: '临时覆盖代理地址（如 127.0.0.1 或 192.168.9.1，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      proxy_port:
+        description: '临时覆盖代理端口（如 7890，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      proxy_fallback:
+        description: '临时覆盖断线回退（如 DIRECT，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      pac_proxy_raw:
+        description: '高级：临时覆盖完整 PAC 代理串（留空则由上方协议/地址/端口自动拼装）'
         required: false
         default: ''
         type: string
       enable_dns_resolve:
-        description: 'direct.pac 对未命中域名的请求启用 dnsResolve 匹配 CIDR（留空按默认配置）'
+        description: 'direct.pac 启用 dnsResolve 匹配 CIDR（填 true 或 false，留空按默认）'
         required: false
         default: ''
-        type: choice
-        options:
-          - ''
-          - 'false'
-          - 'true'
+        type: string
       force_update:
         description: '强制重新生成并重新发布 Release（即使规则哈希无变化）'
         required: false
@@ -51,64 +112,6 @@ permissions:
 concurrency:
   group: update-pac-from-clash-rules
   cancel-in-progress: false
-
-# =============================================================================
-# 顶层集中配置区（所有参数与开关均在此统一管理，亦可通过仓库 Variables 覆盖）
-# =============================================================================
-env:
-  # ---------- 上游规则源（主源 raw.githubusercontent.com + 备用 jsDelivr 镜像） ----------
-  UPSTREAM_PROXY_URL: 'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt'
-  FALLBACK_PROXY_URL: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt'
-
-  UPSTREAM_DIRECT_URL: 'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt'
-  FALLBACK_DIRECT_URL: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt'
-
-  UPSTREAM_LANCIDR_URL: 'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/lancidr.txt'
-  FALLBACK_LANCIDR_URL: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/lancidr.txt'
-
-  UPSTREAM_CNCIDR_URL: 'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/cncidr.txt'
-  FALLBACK_CNCIDR_URL: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt'
-
-  # ---------- PAC 代理返回值配置 ----------
-  # 优先级: 手动触发输入 > 仓库 Variables.PAC_PROXY > 默认值
-  # 常见写法:
-  #   'PROXY 127.0.0.1:7890'                             (严格模式 Fail-Closed，代理断开不回退直连)
-  #   'PROXY 192.168.9.1:7890'                           (局域网软路由/网关代理)
-  #   'PROXY 127.0.0.1:7890; DIRECT'                     (代理不可用时自动降级直连)
-  #   'SOCKS5 127.0.0.1:7890; PROXY 127.0.0.1:7890'      (优先 SOCKS5，回退 HTTP)
-  PAC_PROXY: ${{ inputs.pac_proxy || vars.PAC_PROXY || 'PROXY 127.0.0.1:7890' }}
-  PAC_DIRECT: 'DIRECT'
-
-  # ---------- 任务二 (direct.pac) 高级开关 ----------
-  # 是否放行纯主机名（如 localhost、nas）及 .local/.lan/.home.arpa 等内网保留后缀（建议保持 true）
-  BYPASS_LOCAL_HOSTNAMES: ${{ vars.BYPASS_LOCAL_HOSTNAMES || 'true' }}
-
-  # 是否对未命中 direct.txt 的域名调用 dnsResolve(host) 解析 IP 后再匹配 lancidr + cncidr
-  #   false (默认推荐): 零 DNS 泄漏、零同步阻塞卡顿，对所有直接 IPv4/IPv6 访问实时匹配 CIDR
-  #   true            : 未命中 direct.txt 的域名会触发本地 DNS 解析并匹配 lancidr + cncidr
-  ENABLE_DNS_RESOLVE_FOR_CIDR: ${{ inputs.enable_dns_resolve || vars.ENABLE_DNS_RESOLVE_FOR_CIDR || 'false' }}
-
-  # ---------- 可选自定义追加规则（逗号分隔，支持 +.domain.com 或精确域名） ----------
-  EXTRA_PROXY_DOMAINS: ${{ vars.EXTRA_PROXY_DOMAINS || '' }}
-  EXTRA_DIRECT_DOMAINS: ${{ vars.EXTRA_DIRECT_DOMAINS || '' }}
-
-  # ---------- 产物输出与发布配置 ----------
-  OUTPUT_DIR: 'dist'
-  PROXY_PAC_NAME: 'proxy.pac'
-  DIRECT_PAC_NAME: 'direct.pac'
-
-  # 是否同步发布/更新 GitHub Release（使用固定标签，下载链接永久不变）
-  PUBLISH_RELEASE: 'true'
-  RELEASE_TAG: 'latest'
-
-  # 提交更新后是否自动请求 jsDelivr Purge API 刷新 CDN 缓存
-  PURGE_JSDELIVR: 'true'
-
-  # ---------- 安全熔断阈值（防止上游异常返回空页/错误页覆盖现有 PAC） ----------
-  MIN_PROXY_RULES: '100'
-  MIN_DIRECT_RULES: '100'
-  MIN_LANCIDR_RULES: '5'
-  MIN_CNCIDR_RULES: '100'
 
 jobs:
   build-pac:
@@ -141,17 +144,55 @@ jobs:
           from pathlib import Path
           from typing import Dict, List, Optional, Set, Tuple
 
-          USER_AGENT = "clash-rules-pac-workflow/2.1 (+https://github.com/Loyalsoldier/clash-rules)"
+          USER_AGENT = "clash-rules-pac-workflow/2.2 (+https://github.com/Loyalsoldier/clash-rules)"
           DOMAIN_VALID_RE = re.compile(
               r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$"
           )
           RULE_HASH_RE = re.compile(r"^//\s*Rule-Hash:\s*([0-9a-f]{64})\s*$", re.MULTILINE)
+          ALLOWED_PROXY_TYPES = {"PROXY", "SOCKS5", "SOCKS", "SOCKS4", "HTTP", "HTTPS"}
 
           def env_bool(key: str, default: bool = False) -> bool:
               val = os.environ.get(key)
               if val is None or val.strip() == "":
                   return default
               return val.strip().lower() in ("1", "true", "yes", "on")
+
+          def resolve_proxy_config() -> Dict[str, object]:
+              raw_override = os.environ.get("PAC_PROXY_RAW", "").strip()
+              proxy_type = os.environ.get("PROXY_TYPE", "PROXY").strip().upper()
+              proxy_host = os.environ.get("PROXY_HOST", "127.0.0.1").strip()
+              proxy_port_str = os.environ.get("PROXY_PORT", "7890").strip()
+              proxy_fallback = os.environ.get("PROXY_FALLBACK", "").strip()
+
+              if proxy_type not in ALLOWED_PROXY_TYPES:
+                  raise ValueError(f"无效的 PROXY_TYPE: {proxy_type}（允许值: {sorted(ALLOWED_PROXY_TYPES)}）")
+              if not proxy_host:
+                  raise ValueError("PROXY_HOST 不能为空")
+              try:
+                  proxy_port = int(proxy_port_str)
+              except ValueError as exc:
+                  raise ValueError(f"无效的 PROXY_PORT: {proxy_port_str}") from exc
+              if not (1 <= proxy_port <= 65535):
+                  raise ValueError(f"PROXY_PORT 超出有效范围 (1-65535): {proxy_port}")
+
+              # IPv6 地址在 PAC 返回串中必须使用方括号包裹，如 PROXY [::1]:7890
+              host_clean = proxy_host[1:-1] if (proxy_host.startswith("[") and proxy_host.endswith("]")) else proxy_host
+              host_formatted = f"[{host_clean}]" if ":" in host_clean else host_clean
+
+              if raw_override:
+                  effective = raw_override
+              else:
+                  base = f"{proxy_type} {host_formatted}:{proxy_port}"
+                  effective = f"{base}; {proxy_fallback}" if proxy_fallback else base
+
+              return {
+                  "type": proxy_type,
+                  "host": host_clean,
+                  "port": proxy_port,
+                  "fallback": proxy_fallback,
+                  "override": raw_override,
+                  "effective": effective,
+              }
 
           def fetch_text(urls: List[str], local_override: Optional[str] = None, timeout: int = 30, retries: int = 3) -> Tuple[str, str]:
               if local_override:
@@ -383,15 +424,36 @@ jobs:
               tmp.write_text(content, encoding="utf-8", newline="\n")
               os.replace(tmp, path)
 
+          def render_proxy_header_js(proxy_cfg: Dict[str, object], direct_str: str) -> str:
+              return f"""// -------------------- 代理地址与端口参数区（下载后也可直接修改此处） --------------------
+          var PROXY_TYPE     = {json.dumps(proxy_cfg["type"])};       // 代理协议: PROXY / SOCKS5 / SOCKS / HTTPS
+          var PROXY_HOST     = {json.dumps(proxy_cfg["host"])};   // 代理地址: IP 或域名（如 127.0.0.1 / 192.168.9.1）
+          var PROXY_PORT     = {proxy_cfg["port"]};          // 代理端口: 1~65535
+          var PROXY_FALLBACK = {json.dumps(proxy_cfg["fallback"])};            // 断线回退: ""(不回退) 或 "DIRECT" 或备用代理
+          var PROXY_OVERRIDE = {json.dumps(proxy_cfg["override"])};            // 高级覆盖: 非空时直接使用此完整返回串
+          var DIRECT         = {json.dumps(direct_str)};
+
+          var PROXY = (function () {{
+              if (PROXY_OVERRIDE) {{
+                  return PROXY_OVERRIDE;
+              }}
+              var hostPart = (PROXY_HOST.indexOf(":") !== -1 && PROXY_HOST.charCodeAt(0) !== 91)
+                  ? ("[" + PROXY_HOST + "]")
+                  : PROXY_HOST;
+              var base = PROXY_TYPE + " " + hostPart + ":" + PROXY_PORT;
+              return PROXY_FALLBACK ? (base + "; " + PROXY_FALLBACK) : base;
+          }})();"""
+
           def render_proxy_pac(
               source_url: str,
-              proxy_str: str,
+              proxy_cfg: Dict[str, object],
               direct_str: str,
               domains: Dict[str, List[str]],
               rule_hash: str,
               updated_at: str,
           ) -> str:
               total_rules = sum(len(v) for v in domains.values())
+              header_js = render_proxy_header_js(proxy_cfg, direct_str)
               return f"""// ============================================================================
           // Auto-generated PAC File - 任务一：代理域名名单模式（命中走代理，其余直连）
           // Upstream:   {source_url}
@@ -401,8 +463,8 @@ jobs:
           // Strategy:   HIT proxy.txt -> PROXY | MISS -> DIRECT
           // ============================================================================
 
-          var PROXY = {json.dumps(proxy_str)};
-          var DIRECT = {json.dumps(direct_str)};
+          {header_js}
+
           var hasOwn = Object.prototype.hasOwnProperty;
 
           function buildMap(raw) {{
@@ -489,7 +551,7 @@ jobs:
 
           def render_direct_pac(
               sources: List[str],
-              proxy_str: str,
+              proxy_cfg: Dict[str, object],
               direct_str: str,
               bypass_local_hostnames: bool,
               enable_dns_resolve: bool,
@@ -502,6 +564,7 @@ jobs:
               updated_at: str,
           ) -> str:
               total_domains = sum(len(v) for v in domains.values())
+              header_js = render_proxy_header_js(proxy_cfg, direct_str)
               return f"""// ============================================================================
           // Auto-generated PAC File - 任务二：直连名单模式（lancidr + direct + cncidr 均直连，其余走代理）
           // Upstreams:  {", ".join(sources)}
@@ -512,10 +575,10 @@ jobs:
           // Options:    BypassLocalHostnames={str(bypass_local_hostnames).lower()} | DnsResolveForCidr={str(enable_dns_resolve).lower()}
           // ============================================================================
 
-          var PROXY = {json.dumps(proxy_str)};
-          var DIRECT = {json.dumps(direct_str)};
+          {header_js}
           var BYPASS_LOCAL_HOSTNAMES = {str(bypass_local_hostnames).lower()};
-          var ENABLE_DNS_RESOLVE = {str(enable_dns_resolve).lower()};
+          var ENABLE_DNS_RESOLVE     = {str(enable_dns_resolve).lower()};
+
           var hasOwn = Object.prototype.hasOwnProperty;
 
           function buildMap(raw) {{
@@ -784,7 +847,7 @@ jobs:
           """.lstrip("\n")
 
           def main() -> int:
-              pac_proxy = os.environ.get("PAC_PROXY", "PROXY 127.0.0.1:7890").strip()
+              proxy_cfg = resolve_proxy_config()
               pac_direct = os.environ.get("PAC_DIRECT", "DIRECT").strip()
               bypass_local_hostnames = env_bool("BYPASS_LOCAL_HOSTNAMES", True)
               enable_dns_resolve = env_bool("ENABLE_DNS_RESOLVE_FOR_CIDR", False)
@@ -821,8 +884,8 @@ jobs:
               proxy_hash = hashlib.sha256(
                   json.dumps(
                       {
-                          "schema": "pac-v2-proxy",
-                          "proxy": pac_proxy,
+                          "schema": "pac-v2.2-proxy",
+                          "proxy_cfg": proxy_cfg,
                           "direct": pac_direct,
                           "domains": proxy_opt,
                       },
@@ -835,7 +898,7 @@ jobs:
               if proxy_changed:
                   atomic_write(
                       proxy_pac_path,
-                      render_proxy_pac(proxy_src, pac_proxy, pac_direct, proxy_opt, proxy_hash, now_utc8),
+                      render_proxy_pac(proxy_src, proxy_cfg, pac_direct, proxy_opt, proxy_hash, now_utc8),
                   )
 
               # -------------------- 任务二：lancidr + direct + cncidr -> direct.pac --------------------
@@ -875,8 +938,8 @@ jobs:
               direct_hash = hashlib.sha256(
                   json.dumps(
                       {
-                          "schema": "pac-v2-direct",
-                          "proxy": pac_proxy,
+                          "schema": "pac-v2.2-direct",
+                          "proxy_cfg": proxy_cfg,
                           "direct": pac_direct,
                           "bypass_local_hostnames": bypass_local_hostnames,
                           "enable_dns_resolve": enable_dns_resolve,
@@ -895,7 +958,7 @@ jobs:
                       direct_pac_path,
                       render_direct_pac(
                           [lan_src, direct_src, cn_src],
-                          pac_proxy,
+                          proxy_cfg,
                           pac_direct,
                           bypass_local_hostnames,
                           enable_dns_resolve,
@@ -915,6 +978,7 @@ jobs:
               repo = os.environ.get("GITHUB_REPOSITORY", "<owner>/<repo>")
               branch = os.environ.get("GITHUB_REF_NAME", "main")
               rel_tag = os.environ.get("RELEASE_TAG", "latest")
+              rel_dir = out_dir.as_posix().strip("/")
 
               summary_lines = [
                   f"### PAC 自动构建报告（{now_utc8}）",
@@ -925,14 +989,14 @@ jobs:
                   f"| 任务二 | `{direct_name}` | 3 份规则直连 / 其余代理 | {direct_raw_cnt} → {direct_final_cnt}（裁剪 {direct_pruned}） | LAN {lan_raw_cnt} + CN {cn_raw_cnt} → v4:{len(merged_v4)} / v6:{len(merged_v6)} | {d_kb} KB | `{direct_hash[:12]}` | {'已更新' if direct_changed else '无变化'} |",
                   "",
                   f"- **上游仓库**: [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)",
-                  f"- **代理返回值 (`PAC_PROXY`)**: `{pac_proxy}`",
+                  f"- **生效代理配置**: `{proxy_cfg['effective']}`（协议 `{proxy_cfg['type']}` / 地址 `{proxy_cfg['host']}` / 端口 `{proxy_cfg['port']}`）",
                   f"- **`direct.pac` 本地主机名直连**: `{bypass_local_hostnames}` | **`dnsResolve` 匹配 CIDR**: `{enable_dns_resolve}`",
                   "",
                   "#### 订阅地址",
                   f"- **Release 直链 (`proxy.pac`)**: `https://github.com/{repo}/releases/download/{rel_tag}/{proxy_name}`",
                   f"- **Release 直链 (`direct.pac`)**: `https://github.com/{repo}/releases/download/{rel_tag}/{direct_name}`",
-                  f"- **jsDelivr CDN (`proxy.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{out_dir.as_posix()}/{proxy_name}`",
-                  f"- **jsDelivr CDN (`direct.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{out_dir.as_posix()}/{direct_name}`",
+                  f"- **jsDelivr CDN (`proxy.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{rel_dir}/{proxy_name}`",
+                  f"- **jsDelivr CDN (`direct.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{rel_dir}/{direct_name}`",
               ]
               report = "\n".join(summary_lines)
               print(report)
@@ -986,7 +1050,9 @@ jobs:
           const D = proxyCtx.DIRECT;
 
           assert.ok(P && typeof P === "string", "PROXY 变量无效");
+          assert.strictEqual(P, directCtx.PROXY, "两份 PAC 的 PROXY 返回值不一致");
           assert.strictEqual(D, "DIRECT", "DIRECT 必须为 DIRECT");
+          console.log(`[INFO] 生效代理返回值: ${P}`);
 
           // 任务一：proxy.pac 校验（命中 proxy.txt 走代理，其余直连）
           check("proxy.pac", proxyCtx, [
