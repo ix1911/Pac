@@ -1,14 +1,31 @@
 // ============================================================================
 // Auto-generated PAC File - 任务一：代理域名名单模式（命中走代理，其余直连）
 // Upstream:   https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt
-// Rule-Hash:  ad3a07c9ed22836f0322e3b7c1145cf50085b0a30c731ba08bef61aa0b8d763e
-// Updated-At: 2026-12-08 13:33:37 UTC+8
+// Rule-Hash:  9f89c17018da00c425e74b78ef849af76f4d5712561ea1159c25b1f0485d0293
+// Updated-At: 2026-12-09 15:36:09 UTC+8
 // Rules:      total=26629 (suffix=26532, exact=97, subonly=0, wildcard=0)
 // Strategy:   HIT proxy.txt -> PROXY | MISS -> DIRECT
 // ============================================================================
 
-var PROXY = "PROXY 127.0.0.1:7890";
-var DIRECT = "DIRECT";
+// -------------------- 代理地址与端口参数区（下载后也可直接修改此处） --------------------
+var PROXY_TYPE     = "PROXY";       // 代理协议: PROXY / SOCKS5 / SOCKS / HTTPS
+var PROXY_HOST     = "127.0.0.1";   // 代理地址: IP 或域名（如 127.0.0.1 / 192.168.9.1）
+var PROXY_PORT     = 7890;          // 代理端口: 1~65535
+var PROXY_FALLBACK = "";            // 断线回退: ""(不回退) 或 "DIRECT" 或备用代理
+var PROXY_OVERRIDE = "";            // 高级覆盖: 非空时直接使用此完整返回串
+var DIRECT         = "DIRECT";
+
+var PROXY = (function () {
+    if (PROXY_OVERRIDE) {
+        return PROXY_OVERRIDE;
+    }
+    var hostPart = (PROXY_HOST.indexOf(":") !== -1 && PROXY_HOST.charCodeAt(0) !== 91)
+        ? ("[" + PROXY_HOST + "]")
+        : PROXY_HOST;
+    var base = PROXY_TYPE + " " + hostPart + ":" + PROXY_PORT;
+    return PROXY_FALLBACK ? (base + "; " + PROXY_FALLBACK) : base;
+})();
+
 var hasOwn = Object.prototype.hasOwnProperty;
 
 function buildMap(raw) {
