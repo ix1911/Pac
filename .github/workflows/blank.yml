@@ -1,0 +1,1649 @@
+# =============================================================================
+# Clash Rules -> 双模式 PAC 自动构建与发布工作流（参数前置 / 容灾加固 / Node 24 原生）
+# -----------------------------------------------------------------------------
+# 任务一 (dist/proxy.pac) : proxy.txt 命中走代理，其余直连
+# 任务二 (dist/direct.pac): lancidr.txt + direct.txt + cncidr.txt 均直连，其余走代理
+# 定时执行: 每日 UTC+8 07:00（UTC 23:00）
+# =============================================================================
+
+name: Update PAC from clash-rules
+
+# =============================================================================
+# 【最顶部参数配置区】直接修改下方单引号内的默认值即可（无需改动后面任何代码）
+# 优先级: 手动 Run workflow 输入 > 仓库 Settings/Variables 变量 > 下方默认值
+# =============================================================================
+env:
+  # ---------- 1. 代理核心参数（最常用，按需修改这 4 行） ----------
+  # 代理协议: PROXY (HTTP代理，最通用) / SOCKS5 / SOCKS / HTTPS
+  PROXY_TYPE:     ${{ inputs.proxy_type     || vars.PROXY_TYPE     || 'PROXY' }}
+  # 代理地址: 本机填 127.0.0.1，局域网网关/软路由填如 192.168.9.1（支持 IPv4 / IPv6 / 域名）
+  PROXY_HOST:     ${{ inputs.proxy_host     || vars.PROXY_HOST     || '127.0.0.1' }}
+  # 代理端口: 1~65535（常见如 7890 / 7897 / 10808）
+  PROXY_PORT:     ${{ inputs.proxy_port     || vars.PROXY_PORT     || '7890' }}
+  # 断线回退: 留空 '' = 严格不回退(Fail-Closed)；填 'DIRECT' = 代理断开时回退直连；
+  #           也可填备用代理，如 'PROXY 127.0.0.1:7890'（适合主用 SOCKS5 回退 HTTP）
+  PROXY_FALLBACK: ${{ inputs.proxy_fallback || vars.PROXY_FALLBACK || '' }}
+
+  # 高级完整覆盖（留空则自动按上方 4 项拼装；若填写完整串则直接覆盖，兼容旧变量 PAC_PROXY）
+  PAC_PROXY_RAW:  ${{ inputs.pac_proxy_raw  || vars.PAC_PROXY_RAW  || vars.PAC_PROXY || '' }}
+  PAC_DIRECT:     'DIRECT'
+
+  # ---------- 2. 任务二 (direct.pac) 分流开关 ----------
+  # 是否放行纯主机名（localhost、nas）及 .local/.lan/.home.arpa 等内网后缀（建议保持 true）
+  BYPASS_LOCAL_HOSTNAMES:      ${{ vars.BYPASS_LOCAL_HOSTNAMES      || 'true' }}
+  # 是否对未命中 direct.txt 的域名调用 dnsResolve 解析 IP 后匹配 lancidr + cncidr
+  #   false (默认推荐): 零 DNS 泄漏、零浏览器卡顿，直接 IPv4/IPv6 访问实时匹配 CIDR
+  #   true            : 未命中 direct.txt 的域名会触发本地 DNS 解析再匹配 CIDR
+  ENABLE_DNS_RESOLVE_FOR_CIDR: ${{ inputs.enable_dns_resolve || vars.ENABLE_DNS_RESOLVE_FOR_CIDR || 'false' }}
+
+  # ---------- 3. 可选自定义追加域名（逗号分隔，支持 +.domain.com 或精确域名） ----------
+  EXTRA_PROXY_DOMAINS:  ${{ vars.EXTRA_PROXY_DOMAINS  || '' }}
+  EXTRA_DIRECT_DOMAINS: ${{ vars.EXTRA_DIRECT_DOMAINS || '' }}
+
+  # ---------- 4. 输出与发布开关 ----------
+  OUTPUT_DIR:      'dist'
+  PROXY_PAC_NAME:  'proxy.pac'
+  DIRECT_PAC_NAME: 'direct.pac'
+  PUBLISH_RELEASE: 'true'      # 同步发布/更新 GitHub Release
+  RELEASE_TAG:     'latest'    # 固定 Release 标签（下载直链永久不变）
+  PURGE_JSDELIVR:  'true'      # 提交后尝试刷新 jsDelivr CDN 缓存（best-effort）
+
+  # ---------- 5. 上游规则源（主源 -> jsDelivr 镜像 -> Release 资产 -> 独立源多级容灾） ----------
+  UPSTREAM_PROXY_URL:    'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt'
+  FALLBACK_PROXY_URL:    'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt'
+  BACKUP_PROXY_URL:      'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/proxy.txt'
+
+  UPSTREAM_DIRECT_URL:   'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt'
+  FALLBACK_DIRECT_URL:   'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt'
+  BACKUP_DIRECT_URL:     'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/direct.txt'
+
+  UPSTREAM_LANCIDR_URL:  'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/lancidr.txt'
+  FALLBACK_LANCIDR_URL:  'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/lancidr.txt'
+  BACKUP_LANCIDR_URL:    'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/lancidr.txt'
+  GEOIP_LANCIDR_URL:     'https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/private.txt'
+  GEOIP_LANCIDR_CDN_URL: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/private.txt'
+
+  UPSTREAM_CNCIDR_URL:   'https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/cncidr.txt'
+  FALLBACK_CNCIDR_URL:   'https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt'
+  BACKUP_CNCIDR_URL:     'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/cncidr.txt'
+  GEOIP_CNCIDR_URL:      'https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt'
+  GEOIP_CNCIDR_CDN_URL:  'https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/cn.txt'
+
+  # 全部远端 lancidr 源均异常时，是否允许降级使用内置 IANA RFC 保留网段基线并输出警告（默认 true）
+  ALLOW_BUILTIN_LANCIDR_FALLBACK: ${{ vars.ALLOW_BUILTIN_LANCIDR_FALLBACK || 'true' }}
+
+  # ---------- 6. 安全熔断阈值（防止上游异常返回空页覆盖现有 PAC） ----------
+  MIN_PROXY_RULES:   '100'
+  MIN_DIRECT_RULES:  '100'
+  MIN_LANCIDR_RULES: '5'
+  MIN_CNCIDR_RULES:  '100'
+
+on:
+  schedule:
+    # UTC 23:00 = UTC+8 次日 07:00
+    - cron: '0 23 * * *'
+  workflow_dispatch:
+    inputs:
+      proxy_type:
+        description: '临时覆盖代理协议（PROXY / SOCKS5 / SOCKS / HTTPS，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      proxy_host:
+        description: '临时覆盖代理地址（如 127.0.0.1 或 192.168.9.1，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      proxy_port:
+        description: '临时覆盖代理端口（如 7890，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      proxy_fallback:
+        description: '临时覆盖断线回退（如 DIRECT，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      pac_proxy_raw:
+        description: '高级：临时覆盖完整 PAC 代理串（留空则由上方协议/地址/端口自动拼装）'
+        required: false
+        default: ''
+        type: string
+      enable_dns_resolve:
+        description: 'direct.pac 启用 dnsResolve 匹配 CIDR（填 true 或 false，留空按默认）'
+        required: false
+        default: ''
+        type: string
+      force_update:
+        description: '强制重新生成并重新发布 Release（即使规则哈希无变化）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-pac-from-clash-rules
+  cancel-in-progress: false
+
+jobs:
+  build-pac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REPORT_FILE: ${{ runner.temp }}/pac_build_report.md
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: 拉取上游规则并生成 proxy.pac 与 direct.pac
+        env:
+          FORCE_UPDATE: ${{ inputs.force_update || false }}
+        run: |
+          python3 --version
+          python3 - << 'PYEOF'
+          import datetime
+          import gzip
+          import hashlib
+          import ipaddress
+          import json
+          import os
+          import re
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+          import zlib
+          from pathlib import Path
+          from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+          USER_AGENT = "clash-rules-pac-workflow/2.3 (+https://github.com/Loyalsoldier/clash-rules)"
+          DOMAIN_VALID_RE = re.compile(
+              r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$"
+          )
+          RULE_HASH_RE = re.compile(r"^//\s*Rule-Hash:\s*([0-9a-f]{64})\s*$", re.MULTILINE)
+          ALLOWED_PROXY_TYPES = {"PROXY", "SOCKS5", "SOCKS", "SOCKS4", "HTTP", "HTTPS"}
+          CIDR_RULE_PREFIXES = {"IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR", "SRC-IP-CIDR6"}
+          CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+          # IANA RFC Special-Purpose Address Registries 标准局域网/保留段（仅当全部远端 lancidr 源均不可用时作为最后兜底）
+          BUILTIN_IANA_LANCIDR = "\n".join(
+              [
+                  "0.0.0.0/8",
+                  "10.0.0.0/8",
+                  "100.64.0.0/10",
+                  "127.0.0.0/8",
+                  "169.254.0.0/16",
+                  "172.16.0.0/12",
+                  "192.0.0.0/24",
+                  "192.0.2.0/24",
+                  "192.88.99.0/24",
+                  "192.168.0.0/16",
+                  "198.18.0.0/15",
+                  "198.51.100.0/24",
+                  "203.0.113.0/24",
+                  "224.0.0.0/4",
+                  "240.0.0.0/4",
+                  "255.255.255.255/32",
+                  "::/128",
+                  "::1/128",
+                  "::ffff:0:0/96",
+                  "64:ff9b::/96",
+                  "100::/64",
+                  "2001::/32",
+                  "2001:20::/28",
+                  "2001:db8::/32",
+                  "2002::/16",
+                  "fc00::/7",
+                  "fe80::/10",
+                  "ff00::/8",
+              ]
+          )
+
+          def env_bool(key: str, default: bool = False) -> bool:
+              val = os.environ.get(key)
+              if val is None or val.strip() == "":
+                  return default
+              return val.strip().lower() in ("1", "true", "yes", "on")
+
+          def emit_gha_warning(message: str) -> None:
+              clean = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::warning::{clean}")
+
+          def normalize_rel_dir(raw_dir: str) -> str:
+              cleaned = raw_dir.strip().replace("\\", "/")
+              while cleaned.startswith("./"):
+                  cleaned = cleaned[2:]
+              cleaned = cleaned.strip("/")
+              return cleaned or "dist"
+
+          def resolve_proxy_config() -> Dict[str, object]:
+              raw_override = os.environ.get("PAC_PROXY_RAW", "").strip()
+              proxy_type = os.environ.get("PROXY_TYPE", "PROXY").strip().upper()
+              proxy_host = os.environ.get("PROXY_HOST", "127.0.0.1").strip()
+              proxy_port_str = os.environ.get("PROXY_PORT", "7890").strip()
+              proxy_fallback = os.environ.get("PROXY_FALLBACK", "").strip()
+
+              if raw_override:
+                  if CONTROL_CHAR_RE.search(raw_override):
+                      raise ValueError("PAC_PROXY_RAW 包含非法控制字符（如换行符）")
+                  host_clean = proxy_host[1:-1] if (proxy_host.startswith("[") and proxy_host.endswith("]")) else proxy_host
+                  try:
+                      proxy_port = int(proxy_port_str) if proxy_port_str else 7890
+                  except ValueError:
+                      proxy_port = 7890
+                  return {
+                      "type": proxy_type or "PROXY",
+                      "host": host_clean or "127.0.0.1",
+                      "port": proxy_port,
+                      "fallback": proxy_fallback,
+                      "override": raw_override,
+                      "effective": raw_override,
+                  }
+
+              if proxy_type not in ALLOWED_PROXY_TYPES:
+                  raise ValueError(f"无效的 PROXY_TYPE: {proxy_type}（允许值: {sorted(ALLOWED_PROXY_TYPES)}）")
+              if not proxy_host or CONTROL_CHAR_RE.search(proxy_host):
+                  raise ValueError("PROXY_HOST 不能为空或包含非法控制字符")
+              if CONTROL_CHAR_RE.search(proxy_fallback):
+                  raise ValueError("PROXY_FALLBACK 包含非法控制字符（如换行符）")
+              try:
+                  proxy_port = int(proxy_port_str)
+              except ValueError as exc:
+                  raise ValueError(f"无效的 PROXY_PORT: {proxy_port_str}") from exc
+              if not (1 <= proxy_port <= 65535):
+                  raise ValueError(f"PROXY_PORT 超出有效范围 (1-65535): {proxy_port}")
+
+              # IPv6 地址在 PAC 返回串中必须使用方括号包裹，如 PROXY [::1]:7890
+              host_clean = proxy_host[1:-1] if (proxy_host.startswith("[") and proxy_host.endswith("]")) else proxy_host
+              host_formatted = f"[{host_clean}]" if ":" in host_clean else host_clean
+
+              base = f"{proxy_type} {host_formatted}:{proxy_port}"
+              effective = f"{base}; {proxy_fallback}" if proxy_fallback else base
+
+              return {
+                  "type": proxy_type,
+                  "host": host_clean,
+                  "port": proxy_port,
+                  "fallback": proxy_fallback,
+                  "override": raw_override,
+                  "effective": effective,
+              }
+
+          def decode_http_body(raw_bytes: bytes, content_encoding: str) -> str:
+              enc = (content_encoding or "").lower()
+              data = raw_bytes
+              # 兼容服务器声明 Content-Encoding 或代理强制返回 gzip 魔数的情况
+              if "gzip" in enc or data[:2] == b"\x1f\x8b":
+                  data = gzip.decompress(data)
+              elif "deflate" in enc:
+                  try:
+                      data = zlib.decompress(data)
+                  except zlib.error:
+                      data = zlib.decompress(data, -zlib.MAX_WBITS)
+              return data.decode("utf-8-sig", errors="replace")
+
+          def preview_lines(text: str, limit: int = 3) -> List[str]:
+              out: List[str] = []
+              for line in text.splitlines():
+                  s = line.strip()
+                  if s:
+                      out.append(repr(s[:120]))
+                      if len(out) >= limit:
+                          break
+              return out
+
+          def fetch_raw_url(url: str, timeout: int = 30, retries: int = 3) -> Tuple[str, Dict[str, Any]]:
+              last_err: Optional[Exception] = None
+              for attempt in range(1, retries + 1):
+                  try:
+                      req = urllib.request.Request(
+                          url,
+                          headers={
+                              "User-Agent": USER_AGENT,
+                              "Accept": "text/plain, text/yaml, application/x-yaml, */*",
+                              "Accept-Encoding": "gzip, deflate",
+                          },
+                      )
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          status = getattr(resp, "status", 200)
+                          if status != 200:
+                              raise urllib.error.HTTPError(url, status, f"HTTP {status}", resp.headers, None)
+                          raw_bytes = resp.read()
+                          content_type = resp.headers.get("Content-Type", "")
+                          content_encoding = resp.headers.get("Content-Encoding", "")
+                          text = decode_http_body(raw_bytes, content_encoding)
+                          stripped = text.lstrip()
+                          lower_head = stripped[:256].lower()
+                          if not stripped:
+                              raise ValueError("响应内容为空")
+                          if lower_head.startswith(("<!doctype html", "<html", "<head", "<body", "<?xml")):
+                              raise ValueError(f"响应为 HTML/XML 页面而非规则文本（sample={preview_lines(text, 1)}）")
+                          if stripped.startswith("version https://git-lfs.github.com/spec/"):
+                              raise ValueError("响应为 Git LFS 指针而非实际规则内容")
+                          if stripped.startswith("{") and '"payload"' not in stripped[:512]:
+                              raise ValueError(f"响应为非规则 JSON（sample={preview_lines(text, 1)}）")
+                          meta = {
+                              "url": url,
+                              "status": status,
+                              "content_type": content_type,
+                              "content_encoding": content_encoding or "identity",
+                              "raw_bytes": len(raw_bytes),
+                              "decoded_chars": len(text),
+                              "line_count": len(text.splitlines()),
+                          }
+                          return text, meta
+                  except Exception as exc:
+                      last_err = exc
+                      if attempt < retries:
+                          time.sleep(min(2 ** attempt, 8))
+              raise RuntimeError(f"{url} (重试 {retries} 次失败): {last_err}")
+
+          def strip_unquoted_comment(line: str) -> str:
+              in_quote: Optional[str] = None
+              escaped = False
+              for idx, ch in enumerate(line):
+                  if escaped:
+                      escaped = False
+                      continue
+                  if in_quote:
+                      if ch == "\\" and in_quote == '"':
+                          escaped = True
+                      elif ch == in_quote:
+                          in_quote = None
+                  else:
+                      if ch in ("'", '"'):
+                          in_quote = ch
+                      elif ch == "#":
+                          return line[:idx].rstrip()
+              return line.rstrip()
+
+          def unquote_token(token: str) -> str:
+              s = token.strip()
+              if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+                  q = s[0]
+                  inner = s[1:-1]
+                  if q == "'":
+                      inner = inner.replace("''", "'")
+                  else:
+                      inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+                  return inner.strip()
+              return s
+
+          def parse_flow_items(flow_body: str) -> List[str]:
+              items: List[str] = []
+              buf: List[str] = []
+              in_quote: Optional[str] = None
+              escaped = False
+              for ch in flow_body:
+                  if escaped:
+                      buf.append(ch)
+                      escaped = False
+                      continue
+                  if in_quote:
+                      buf.append(ch)
+                      if ch == "\\" and in_quote == '"':
+                          escaped = True
+                      elif ch == in_quote:
+                          in_quote = None
+                  else:
+                      if ch in ("'", '"'):
+                          in_quote = ch
+                          buf.append(ch)
+                      elif ch == ",":
+                          tok = unquote_token("".join(buf))
+                          if tok:
+                              items.append(tok)
+                          buf = []
+                      else:
+                          buf.append(ch)
+              tail = unquote_token("".join(buf))
+              if tail:
+                  items.append(tail)
+              return items
+
+          def extract_rule_tokens(raw_text: str) -> List[str]:
+              """零依赖宽容提取器：兼容 JSON、块级 YAML、流式 YAML 数组、纯文本列表与行尾注释。"""
+              stripped = raw_text.strip()
+              if not stripped:
+                  return []
+
+              # 1. JSON 格式：{"payload": [...]} 或 [...]
+              if stripped[0] in ("{", "["):
+                  try:
+                      obj = json.loads(stripped)
+                      if isinstance(obj, dict) and isinstance(obj.get("payload"), list):
+                          return [str(x).strip() for x in obj["payload"] if str(x).strip()]
+                      if isinstance(obj, list):
+                          return [str(x).strip() for x in obj if str(x).strip()]
+                  except (ValueError, TypeError):
+                      pass
+
+              # 2. 流式 YAML：payload: ['a', 'b']（支持单行与多行跨行数组）
+              flow_match = re.search(r"(?im)^\s*payload\s*:\s*\[(.*)\]\s*$", raw_text, re.DOTALL)
+              if flow_match:
+                  cleaned_flow = "\n".join(strip_unquoted_comment(ln) for ln in flow_match.group(1).splitlines())
+                  return parse_flow_items(cleaned_flow)
+
+              # 3. 标准 YAML 块列表 / Clash 规则 / 纯文本逐行列表
+              tokens: List[str] = []
+              for raw_line in raw_text.splitlines():
+                  line = strip_unquoted_comment(raw_line).strip()
+                  if not line or line in ("---", "...", "[", "]"):
+                      continue
+                  low = line.lower()
+                  if low in ("payload:", "payload: []", "payload: [", "rules:", "rules: []"):
+                      continue
+                  if line.startswith("-"):
+                      line = line[1:].strip()
+                      if not line:
+                          continue
+                  # 兼容多行流式数组残留尾随逗号（如 '10.0.0.0/8',）
+                  if line.endswith(",") and not line.upper().startswith(("DOMAIN", "IP-CIDR", "SRC-IP-CIDR")):
+                      line = line[:-1].strip()
+                  if line.startswith("[") and line.endswith("]"):
+                      tokens.extend(parse_flow_items(line[1:-1]))
+                      continue
+                  tok = unquote_token(line)
+                  if tok:
+                      tokens.append(tok)
+              return tokens
+
+          def is_ip_literal(value: str) -> bool:
+              try:
+                  ipaddress.ip_address(value)
+                  return True
+              except ValueError:
+                  return False
+
+          def normalize_domain(domain: str) -> Optional[str]:
+              d = domain.strip().lower().rstrip(".")
+              if not d or ".." in d or len(d) > 253:
+                  return None
+              if ":" in d or "/" in d or is_ip_literal(d):
+                  return None
+              if not d.isascii():
+                  try:
+                      d = d.encode("idna").decode("ascii").lower()
+                  except UnicodeError:
+                      return None
+              if not DOMAIN_VALID_RE.match(d):
+                  return None
+              return d
+
+          def parse_domain_rules(raw_text: str, extra_csv: str = "") -> Tuple[Dict[str, Set[str]], int, Dict[str, Any]]:
+              buckets: Dict[str, Set[str]] = {"suffix": set(), "exact": set(), "subonly": set(), "wildcard": set()}
+              raw_count = 0
+              skipped_count = 0
+              sample_skipped: List[str] = []
+
+              tokens = extract_rule_tokens(raw_text)
+              if extra_csv:
+                  tokens.extend([x.strip() for x in re.split(r"[\s,;]+", extra_csv) if x.strip()])
+
+              for item in tokens:
+                  if "," in item:
+                      parts = [p.strip() for p in item.split(",")]
+                      rule_type = parts[0].upper()
+                      val = parts[1] if len(parts) > 1 else ""
+                      if rule_type == "DOMAIN-SUFFIX":
+                          d = normalize_domain(val)
+                          if d:
+                              buckets["suffix"].add(d)
+                              raw_count += 1
+                              continue
+                      elif rule_type == "DOMAIN":
+                          d = normalize_domain(val)
+                          if d:
+                              buckets["exact"].add(d)
+                              raw_count += 1
+                              continue
+                      elif rule_type == "DOMAIN-WILDCARD" and val.startswith("*."):
+                          d = normalize_domain(val[2:])
+                          if d:
+                              buckets["wildcard"].add(d)
+                              raw_count += 1
+                              continue
+                      skipped_count += 1
+                      if len(sample_skipped) < 5:
+                          sample_skipped.append(repr(item[:80]))
+                      continue
+
+                  if item.startswith("+."):
+                      d = normalize_domain(item[2:])
+                      target = "suffix"
+                  elif item.startswith("*."):
+                      d = normalize_domain(item[2:])
+                      target = "wildcard"
+                  elif item.startswith("."):
+                      d = normalize_domain(item[1:])
+                      target = "subonly"
+                  else:
+                      d = normalize_domain(item)
+                      target = "exact"
+
+                  if d:
+                      buckets[target].add(d)
+                      raw_count += 1
+                  else:
+                      skipped_count += 1
+                      if len(sample_skipped) < 5:
+                          sample_skipped.append(repr(item[:80]))
+
+              diag = {
+                  "total_tokens": len(tokens),
+                  "valid_count": raw_count,
+                  "skipped_count": skipped_count,
+                  "sample_skipped": sample_skipped,
+              }
+              return buckets, raw_count, diag
+
+          def has_ancestor(domain: str, domain_set: Set[str], include_self: bool = True) -> bool:
+              cur = domain
+              if include_self and cur in domain_set:
+                  return True
+              idx = cur.find(".")
+              while idx != -1:
+                  cur = cur[idx + 1:]
+                  if cur in domain_set:
+                      return True
+                  idx = cur.find(".")
+              return False
+
+          def optimize_domain_rules(buckets: Dict[str, Set[str]]) -> Tuple[Dict[str, List[str]], int]:
+              pruned = 0
+              suffix: Set[str] = set()
+              for d in sorted(buckets["suffix"], key=lambda x: (x.count("."), x)):
+                  if has_ancestor(d, suffix, True):
+                      pruned += 1
+                  else:
+                      suffix.add(d)
+
+              subonly: Set[str] = set()
+              for d in sorted(buckets["subonly"], key=lambda x: (x.count("."), x)):
+                  if has_ancestor(d, suffix, True) or has_ancestor(d, subonly, True):
+                      pruned += 1
+                  else:
+                      subonly.add(d)
+
+              exact: Set[str] = set()
+              for d in sorted(buckets["exact"]):
+                  if has_ancestor(d, suffix, True) or has_ancestor(d, subonly, False):
+                      pruned += 1
+                  else:
+                      exact.add(d)
+
+              wildcard: Set[str] = set()
+              for d in sorted(buckets["wildcard"]):
+                  if has_ancestor(d, suffix, True) or has_ancestor(d, subonly, True):
+                      pruned += 1
+                  else:
+                      wildcard.add(d)
+
+              return (
+                  {
+                      "suffix": sorted(suffix),
+                      "exact": sorted(exact),
+                      "subonly": sorted(subonly),
+                      "wildcard": sorted(wildcard),
+                  },
+                  pruned,
+              )
+
+          def extract_cidr_candidate(item: str) -> Optional[str]:
+              if "," not in item:
+                  return item.strip()
+              parts = [p.strip() for p in item.split(",")]
+              first_upper = parts[0].upper()
+              if first_upper in CIDR_RULE_PREFIXES and len(parts) >= 2:
+                  return parts[1]
+              # 兼容无类型前缀但带参数逗号的写法，如 10.0.0.0/8,no-resolve
+              if parts[0]:
+                  return parts[0]
+              return None
+
+          def parse_cidr_rules(raw_text: str) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]], int, Dict[str, Any]]:
+              v4_ranges: List[Tuple[int, int]] = []
+              v6_ranges: List[Tuple[int, int]] = []
+              raw_count = 0
+              skipped_count = 0
+              sample_skipped: List[str] = []
+
+              tokens = extract_rule_tokens(raw_text)
+              for item in tokens:
+                  cand = extract_cidr_candidate(item)
+                  if not cand:
+                      skipped_count += 1
+                      continue
+                  try:
+                      net = ipaddress.ip_network(cand, strict=False)
+                  except ValueError:
+                      skipped_count += 1
+                      if len(sample_skipped) < 5:
+                          sample_skipped.append(repr(item[:80]))
+                      continue
+                  start_int = int(net.network_address)
+                  end_int = int(net.broadcast_address)
+                  if net.version == 4:
+                      v4_ranges.append((start_int, end_int))
+                  else:
+                      v6_ranges.append((start_int, end_int))
+                  raw_count += 1
+
+              diag = {
+                  "total_tokens": len(tokens),
+                  "valid_count": raw_count,
+                  "skipped_count": skipped_count,
+                  "sample_skipped": sample_skipped,
+              }
+              return v4_ranges, v6_ranges, raw_count, diag
+
+          def load_ruleset_with_fallback(
+              label: str,
+              urls: List[str],
+              parser: Callable[[str], Tuple[Any, int, Dict[str, Any]]],
+              min_rules: int,
+              local_override: Optional[str] = None,
+              builtin_fallback_text: Optional[str] = None,
+              builtin_fallback_label: str = "builtin:iana-rfc",
+          ) -> Tuple[Any, str, int, bool]:
+              """原子化拉取+解析+阈值校验管道：单个源返回空/异常/规则不足时自动无缝切换下一候选源。"""
+              attempts_diag: List[str] = []
+
+              if local_override:
+                  p = Path(local_override)
+                  raw_text = p.read_text(encoding="utf-8-sig")
+                  parsed, valid_cnt, diag = parser(raw_text)
+                  if valid_cnt >= min_rules:
+                      return parsed, f"local:{p.name}", valid_cnt, False
+                  raise RuntimeError(
+                      f"[{label}] 本地文件 {p} 有效规则 ({valid_cnt}) 低于熔断阈值 ({min_rules}) | "
+                      f"diag={diag} | preview={preview_lines(raw_text)}"
+                  )
+
+              dedup_urls: List[str] = []
+              seen: Set[str] = set()
+              for u in urls:
+                  u_clean = (u or "").strip()
+                  if u_clean and u_clean not in seen:
+                      seen.add(u_clean)
+                      dedup_urls.append(u_clean)
+
+              for idx, url in enumerate(dedup_urls):
+                  try:
+                      raw_text, meta = fetch_raw_url(url)
+                  except Exception as exc:
+                      attempts_diag.append(f"源#{idx + 1} 下载异常: {exc}")
+                      continue
+
+                  parsed, valid_cnt, diag = parser(raw_text)
+                  if valid_cnt >= min_rules:
+                      degraded = idx > 0
+                      if degraded:
+                          emit_gha_warning(
+                              f"[{label}] 主源不可用或规则异常，已自动切换至备用源#{idx + 1}: {url} "
+                              f"(有效规则={valid_cnt})。前序失败原因: {' ; '.join(attempts_diag)}"
+                          )
+                      return parsed, url, valid_cnt, degraded
+
+                  attempts_diag.append(
+                      f"源#{idx + 1} 规则熔断: url={url}, http={meta['status']}, "
+                      f"encoding={meta['content_encoding']}, bytes={meta['raw_bytes']}, lines={meta['line_count']}, "
+                      f"valid={valid_cnt}<min({min_rules}), skipped={diag['skipped_count']}, "
+                      f"preview={preview_lines(raw_text)}, skipped_sample={diag['sample_skipped']}"
+                  )
+
+              if builtin_fallback_text:
+                  parsed, valid_cnt, diag = parser(builtin_fallback_text)
+                  if valid_cnt >= min_rules:
+                      emit_gha_warning(
+                          f"[{label}] 全部 {len(dedup_urls)} 个远端源均失败/熔断，已降级使用内置基线 ({builtin_fallback_label}, "
+                          f"有效规则={valid_cnt})。诊断明细: {' ; '.join(attempts_diag)}"
+                      )
+                      return parsed, builtin_fallback_label, valid_cnt, True
+
+              raise RuntimeError(
+                  f"[{label}] 全部候选源均未达到最小有效规则阈值 ({min_rules})，已触发安全熔断（未覆盖现有 PAC）：\n  - "
+                  + "\n  - ".join(attempts_diag or ["未配置任何候选源 URL"])
+              )
+
+          def merge_intervals(intervals: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+              if not intervals:
+                  return []
+              intervals.sort(key=lambda x: (x[0], x[1]))
+              merged = [intervals[0]]
+              for s, e in intervals[1:]:
+                  ps, pe = merged[-1]
+                  if s <= pe + 1:
+                      if e > pe:
+                          merged[-1] = (ps, e)
+                  else:
+                      merged.append((s, e))
+              return merged
+
+          def int_to_base36(n: int) -> str:
+              if n == 0:
+                  return "0"
+              chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+              out = []
+              while n > 0:
+                  n, rem = divmod(n, 36)
+                  out.append(chars[rem])
+              return "".join(reversed(out))
+
+          def encode_v4_ranges(merged: List[Tuple[int, int]]) -> str:
+              parts = []
+              prev_end = 0
+              for idx, (s, e) in enumerate(merged):
+                  delta = s if idx == 0 else (s - prev_end)
+                  span = e - s
+                  parts.append(f"{int_to_base36(delta)}:{int_to_base36(span)}")
+                  prev_end = e
+              return " ".join(parts)
+
+          def encode_v6_ranges(merged: List[Tuple[int, int]]) -> str:
+              return " ".join(f"{s:032x}:{e:032x}" for s, e in merged)
+
+          def read_existing_hash(path: Path) -> Optional[str]:
+              if not path.is_file():
+                  return None
+              try:
+                  head = path.read_text(encoding="utf-8", errors="ignore")[:4096]
+                  m = RULE_HASH_RE.search(head)
+                  return m.group(1) if m else None
+              except OSError:
+                  return None
+
+          def atomic_write(path: Path, content: str) -> None:
+              path.parent.mkdir(parents=True, exist_ok=True)
+              tmp_path: Optional[Path] = None
+              try:
+                  with tempfile.NamedTemporaryFile(
+                      mode="w",
+                      encoding="utf-8",
+                      newline="\n",
+                      dir=path.parent,
+                      prefix=f".{path.name}.",
+                      suffix=".tmp",
+                      delete=False,
+                  ) as tf:
+                      tf.write(content)
+                      tmp_path = Path(tf.name)
+                  os.replace(tmp_path, path)
+              except Exception:
+                  if tmp_path and tmp_path.exists():
+                      try:
+                          tmp_path.unlink()
+                      except OSError:
+                          pass
+                  raise
+
+          def render_proxy_header_js(proxy_cfg: Dict[str, object], direct_str: str) -> str:
+              return f"""// -------------------- 代理地址与端口参数区（下载后也可直接修改此处） --------------------
+          var PROXY_TYPE     = {json.dumps(proxy_cfg["type"])};       // 代理协议: PROXY / SOCKS5 / SOCKS / HTTPS
+          var PROXY_HOST     = {json.dumps(proxy_cfg["host"])};   // 代理地址: IP 或域名（如 127.0.0.1 / 192.168.9.1）
+          var PROXY_PORT     = {proxy_cfg["port"]};          // 代理端口: 1~65535
+          var PROXY_FALLBACK = {json.dumps(proxy_cfg["fallback"])};            // 断线回退: ""(不回退) 或 "DIRECT" 或备用代理
+          var PROXY_OVERRIDE = {json.dumps(proxy_cfg["override"])};            // 高级覆盖: 非空时直接使用此完整返回串
+          var DIRECT         = {json.dumps(direct_str)};
+
+          var PROXY = (function () {{
+              if (PROXY_OVERRIDE) {{
+                  return PROXY_OVERRIDE;
+              }}
+              var hostPart = (PROXY_HOST.indexOf(":") !== -1 && PROXY_HOST.charCodeAt(0) !== 91)
+                  ? ("[" + PROXY_HOST + "]")
+                  : PROXY_HOST;
+              var base = PROXY_TYPE + " " + hostPart + ":" + PROXY_PORT;
+              return PROXY_FALLBACK ? (base + "; " + PROXY_FALLBACK) : base;
+          }})();"""
+
+          def render_proxy_pac(
+              source_url: str,
+              proxy_cfg: Dict[str, object],
+              direct_str: str,
+              domains: Dict[str, List[str]],
+              rule_hash: str,
+              updated_at: str,
+          ) -> str:
+              total_rules = sum(len(v) for v in domains.values())
+              header_js = render_proxy_header_js(proxy_cfg, direct_str)
+              return f"""// ============================================================================
+          // Auto-generated PAC File - 任务一：代理域名名单模式（命中走代理，其余直连）
+          // Upstream:   {source_url}
+          // Rule-Hash:  {rule_hash}
+          // Updated-At: {updated_at}
+          // Rules:      total={total_rules} (suffix={len(domains["suffix"])}, exact={len(domains["exact"])}, subonly={len(domains["subonly"])}, wildcard={len(domains["wildcard"])})
+          // Strategy:   HIT proxy.txt -> PROXY | MISS -> DIRECT
+          // ============================================================================
+
+          {header_js}
+
+          var hasOwn = Object.prototype.hasOwnProperty;
+
+          function buildMap(raw) {{
+              var map = {{}};
+              if (!raw) {{ return map; }}
+              var items = raw.split(" ");
+              for (var i = 0; i < items.length; i++) {{
+                  if (items[i]) {{ map[items[i]] = 1; }}
+              }}
+              return map;
+          }}
+
+          var SUFFIX_MAP = buildMap({json.dumps(" ".join(domains["suffix"]))});
+          var EXACT_MAP = buildMap({json.dumps(" ".join(domains["exact"]))});
+          var SUBONLY_MAP = buildMap({json.dumps(" ".join(domains["subonly"]))});
+          var WILDCARD_MAP = buildMap({json.dumps(" ".join(domains["wildcard"]))});
+
+          var HAS_EXACT = {str(bool(domains["exact"])).lower()};
+          var HAS_SUBONLY = {str(bool(domains["subonly"])).lower()};
+          var HAS_WILDCARD = {str(bool(domains["wildcard"])).lower()};
+
+          function normalizeHost(host) {{
+              if (!host) {{ return ""; }}
+              host = host.toLowerCase();
+              if (host.charCodeAt(0) === 91) {{
+                  var closeIdx = host.indexOf("]");
+                  if (closeIdx !== -1) {{
+                      host = host.slice(1, closeIdx);
+                  }}
+              }}
+              var firstColon = host.indexOf(":");
+              if (firstColon !== -1 && host.indexOf(":", firstColon + 1) === -1) {{
+                  host = host.slice(0, firstColon);
+              }}
+              while (host.length > 0 && host.charCodeAt(host.length - 1) === 46) {{
+                  host = host.slice(0, -1);
+              }}
+              return host;
+          }}
+
+          function matchDomain(host) {{
+              if (HAS_EXACT && hasOwn.call(EXACT_MAP, host)) {{
+                  return true;
+              }}
+              var cur = host;
+              var dotIdx;
+              while (true) {{
+                  if (hasOwn.call(SUFFIX_MAP, cur)) {{
+                      return true;
+                  }}
+                  dotIdx = cur.indexOf(".");
+                  if (dotIdx === -1) {{
+                      break;
+                  }}
+                  cur = cur.slice(dotIdx + 1);
+              }}
+              if (HAS_SUBONLY) {{
+                  dotIdx = host.indexOf(".");
+                  while (dotIdx !== -1) {{
+                      if (hasOwn.call(SUBONLY_MAP, host.slice(dotIdx + 1))) {{
+                          return true;
+                      }}
+                      dotIdx = host.indexOf(".", dotIdx + 1);
+                  }}
+              }}
+              if (HAS_WILDCARD) {{
+                  dotIdx = host.indexOf(".");
+                  if (dotIdx !== -1 && hasOwn.call(WILDCARD_MAP, host.slice(dotIdx + 1))) {{
+                      return true;
+                  }}
+              }}
+              return false;
+          }}
+
+          function FindProxyForURL(url, host) {{
+              host = normalizeHost(host);
+              if (!host) {{
+                  return DIRECT;
+              }}
+              // 局域网纯主机名与 IPv6 字面量直接放行直连
+              if (host.indexOf(".") === -1 || host.indexOf(":") !== -1) {{
+                  return DIRECT;
+              }}
+              return matchDomain(host) ? PROXY : DIRECT;
+          }}
+          """.lstrip("\n")
+
+          def render_direct_pac(
+              sources: List[str],
+              proxy_cfg: Dict[str, object],
+              direct_str: str,
+              bypass_local_hostnames: bool,
+              enable_dns_resolve: bool,
+              domains: Dict[str, List[str]],
+              v4_encoded: str,
+              v4_count: int,
+              v6_encoded: str,
+              v6_count: int,
+              rule_hash: str,
+              updated_at: str,
+          ) -> str:
+              total_domains = sum(len(v) for v in domains.values())
+              header_js = render_proxy_header_js(proxy_cfg, direct_str)
+              return f"""// ============================================================================
+          // Auto-generated PAC File - 任务二：直连名单模式（lancidr + direct + cncidr 均直连，其余走代理）
+          // Upstreams:  {", ".join(sources)}
+          // Rule-Hash:  {rule_hash}
+          // Updated-At: {updated_at}
+          // Rules:      domains={total_domains} (suffix={len(domains["suffix"])}, exact={len(domains["exact"])}, subonly={len(domains["subonly"])}, wildcard={len(domains["wildcard"])}) | merged_ipv4={v4_count} | merged_ipv6={v6_count}
+          // Strategy:   HIT (lancidr | direct | cncidr) -> DIRECT | MISS -> PROXY
+          // Options:    BypassLocalHostnames={str(bypass_local_hostnames).lower()} | DnsResolveForCidr={str(enable_dns_resolve).lower()}
+          // ============================================================================
+
+          {header_js}
+          var BYPASS_LOCAL_HOSTNAMES = {str(bypass_local_hostnames).lower()};
+          var ENABLE_DNS_RESOLVE     = {str(enable_dns_resolve).lower()};
+
+          var hasOwn = Object.prototype.hasOwnProperty;
+
+          function buildMap(raw) {{
+              var map = {{}};
+              if (!raw) {{ return map; }}
+              var items = raw.split(" ");
+              for (var i = 0; i < items.length; i++) {{
+                  if (items[i]) {{ map[items[i]] = 1; }}
+              }}
+              return map;
+          }}
+
+          function buildV4Ranges(raw) {{
+              var starts = [];
+              var ends = [];
+              if (!raw) {{ return [starts, ends]; }}
+              var items = raw.split(" ");
+              var prevEnd = 0;
+              for (var i = 0; i < items.length; i++) {{
+                  var seg = items[i];
+                  if (!seg) {{ continue; }}
+                  var sep = seg.indexOf(":");
+                  var delta = parseInt(seg.slice(0, sep), 36);
+                  var span = parseInt(seg.slice(sep + 1), 36);
+                  var s = (starts.length === 0) ? delta : (prevEnd + delta);
+                  var e = s + span;
+                  starts.push(s);
+                  ends.push(e);
+                  prevEnd = e;
+              }}
+              return [starts, ends];
+          }}
+
+          function buildV6Ranges(raw) {{
+              var starts = [];
+              var ends = [];
+              if (!raw) {{ return [starts, ends]; }}
+              var items = raw.split(" ");
+              for (var i = 0; i < items.length; i++) {{
+                  var seg = items[i];
+                  if (!seg) {{ continue; }}
+                  var sep = seg.indexOf(":");
+                  starts.push(seg.slice(0, sep));
+                  ends.push(seg.slice(sep + 1));
+              }}
+              return [starts, ends];
+          }}
+
+          var SUFFIX_MAP = buildMap({json.dumps(" ".join(domains["suffix"]))});
+          var EXACT_MAP = buildMap({json.dumps(" ".join(domains["exact"]))});
+          var SUBONLY_MAP = buildMap({json.dumps(" ".join(domains["subonly"]))});
+          var WILDCARD_MAP = buildMap({json.dumps(" ".join(domains["wildcard"]))});
+
+          var HAS_EXACT = {str(bool(domains["exact"])).lower()};
+          var HAS_SUBONLY = {str(bool(domains["subonly"])).lower()};
+          var HAS_WILDCARD = {str(bool(domains["wildcard"])).lower()};
+
+          var V4_DATA = buildV4Ranges({json.dumps(v4_encoded)});
+          var V4_STARTS = V4_DATA[0];
+          var V4_ENDS = V4_DATA[1];
+
+          var V6_DATA = buildV6Ranges({json.dumps(v6_encoded)});
+          var V6_STARTS = V6_DATA[0];
+          var V6_ENDS = V6_DATA[1];
+
+          var IPV4_RE = /^(\\d{{1,3}})\\.(\\d{{1,3}})\\.(\\d{{1,3}})\\.(\\d{{1,3}})$/;
+          var HEX4_RE = /^[0-9a-f]{{1,4}}$/;
+
+          function parseIPv4Int(ip) {{
+              var m = IPV4_RE.exec(ip);
+              if (!m) {{ return -1; }}
+              var a = parseInt(m[1], 10);
+              var b = parseInt(m[2], 10);
+              var c = parseInt(m[3], 10);
+              var d = parseInt(m[4], 10);
+              if (a > 255 || b > 255 || c > 255 || d > 255) {{ return -1; }}
+              return ((a * 16777216) + (b * 65536) + (c * 256) + d);
+          }}
+
+          function inRangeBinarySearch(val, starts, ends) {{
+              var lo = 0;
+              var hi = starts.length - 1;
+              while (lo <= hi) {{
+                  var mid = (lo + hi) >> 1;
+                  if (val < starts[mid]) {{
+                      hi = mid - 1;
+                  }} else if (val > ends[mid]) {{
+                      lo = mid + 1;
+                  }} else {{
+                      return true;
+                  }}
+              }}
+              return false;
+          }}
+
+          function pad4(hex) {{
+              while (hex.length < 4) {{
+                  hex = "0" + hex;
+              }}
+              return hex;
+          }}
+
+          function expandIPv6Hex(ip) {{
+              var zIdx = ip.indexOf("%");
+              if (zIdx !== -1) {{
+                  ip = ip.slice(0, zIdx);
+              }}
+              if (!ip || ip.indexOf(":") === -1) {{
+                  return null;
+              }}
+
+              // 处理内嵌 IPv4 尾部（如 ::ffff:192.168.1.1）
+              var lastColon = ip.lastIndexOf(":");
+              var tail = ip.slice(lastColon + 1);
+              if (tail.indexOf(".") !== -1) {{
+                  var v4Int = parseIPv4Int(tail);
+                  if (v4Int === -1) {{ return null; }}
+                  var hi16 = Math.floor(v4Int / 65536).toString(16);
+                  var lo16 = (v4Int % 65536).toString(16);
+                  ip = ip.slice(0, lastColon + 1) + hi16 + ":" + lo16;
+              }}
+
+              var halves = ip.split("::");
+              if (halves.length > 2) {{
+                  return null;
+              }}
+
+              var groups = [];
+              if (halves.length === 2) {{
+                  var left = halves[0] ? halves[0].split(":") : [];
+                  var right = halves[1] ? halves[1].split(":") : [];
+                  var missing = 8 - (left.length + right.length);
+                  if (missing < 1) {{ return null; }}
+                  var i;
+                  for (i = 0; i < left.length; i++) {{ groups.push(left[i]); }}
+                  for (i = 0; i < missing; i++) {{ groups.push("0"); }}
+                  for (i = 0; i < right.length; i++) {{ groups.push(right[i]); }}
+              }} else {{
+                  groups = ip.split(":");
+                  if (groups.length !== 8) {{ return null; }}
+              }}
+
+              var out = "";
+              for (var g = 0; g < 8; g++) {{
+                  if (!HEX4_RE.test(groups[g])) {{ return null; }}
+                  out += pad4(groups[g]);
+              }}
+              return out;
+          }}
+
+          function matchIP(ip) {{
+              if (ip.indexOf(":") !== -1) {{
+                  var hex32 = expandIPv6Hex(ip);
+                  if (!hex32) {{ return false; }}
+                  // 兼容 IPv4-mapped IPv6 (::ffff:0:0/96) 同步检查 IPv4 CIDR 表
+                  if (hex32.slice(0, 24) === "00000000000000000000ffff") {{
+                      var mappedV4 = parseInt(hex32.slice(24), 16);
+                      if (inRangeBinarySearch(mappedV4, V4_STARTS, V4_ENDS)) {{
+                          return true;
+                      }}
+                  }}
+                  return inRangeBinarySearch(hex32, V6_STARTS, V6_ENDS);
+              }}
+              var v4 = parseIPv4Int(ip);
+              if (v4 === -1) {{ return false; }}
+              return inRangeBinarySearch(v4, V4_STARTS, V4_ENDS);
+          }}
+
+          function isLocalHostname(host) {{
+              if (host.indexOf(".") === -1 && host.indexOf(":") === -1) {{
+                  return true;
+              }}
+              return (
+                  host === "localhost" ||
+                  host.slice(-10) === ".localhost" ||
+                  host.slice(-6) === ".local" ||
+                  host.slice(-4) === ".lan" ||
+                  host.slice(-9) === ".internal" ||
+                  host.slice(-10) === ".home.arpa"
+              );
+          }}
+
+          function normalizeHost(host) {{
+              if (!host) {{ return ""; }}
+              host = host.toLowerCase();
+              if (host.charCodeAt(0) === 91) {{
+                  var closeIdx = host.indexOf("]");
+                  if (closeIdx !== -1) {{
+                      host = host.slice(1, closeIdx);
+                  }}
+              }}
+              var firstColon = host.indexOf(":");
+              if (firstColon !== -1 && host.indexOf(":", firstColon + 1) === -1) {{
+                  host = host.slice(0, firstColon);
+              }}
+              while (host.length > 0 && host.charCodeAt(host.length - 1) === 46) {{
+                  host = host.slice(0, -1);
+              }}
+              return host;
+          }}
+
+          function matchDomain(host) {{
+              if (HAS_EXACT && hasOwn.call(EXACT_MAP, host)) {{
+                  return true;
+              }}
+              var cur = host;
+              var dotIdx;
+              while (true) {{
+                  if (hasOwn.call(SUFFIX_MAP, cur)) {{
+                      return true;
+                  }}
+                  dotIdx = cur.indexOf(".");
+                  if (dotIdx === -1) {{
+                      break;
+                  }}
+                  cur = cur.slice(dotIdx + 1);
+              }}
+              if (HAS_SUBONLY) {{
+                  dotIdx = host.indexOf(".");
+                  while (dotIdx !== -1) {{
+                      if (hasOwn.call(SUBONLY_MAP, host.slice(dotIdx + 1))) {{
+                          return true;
+                      }}
+                      dotIdx = host.indexOf(".", dotIdx + 1);
+                  }}
+              }}
+              if (HAS_WILDCARD) {{
+                  dotIdx = host.indexOf(".");
+                  if (dotIdx !== -1 && hasOwn.call(WILDCARD_MAP, host.slice(dotIdx + 1))) {{
+                      return true;
+                  }}
+              }}
+              return false;
+          }}
+
+          function FindProxyForURL(url, host) {{
+              host = normalizeHost(host);
+              if (!host) {{
+                  return PROXY;
+              }}
+
+              // 1. 本地主机名与内网保留后缀直连
+              if (BYPASS_LOCAL_HOSTNAMES && isLocalHostname(host)) {{
+                  return DIRECT;
+              }}
+
+              // 2. IPv4 / IPv6 字面量直接查 lancidr + cncidr 合并区间表（O(log N)，零 DNS 查询）
+              if (host.indexOf(":") !== -1 || parseIPv4Int(host) !== -1) {{
+                  return matchIP(host) ? DIRECT : PROXY;
+              }}
+
+              // 3. 查 direct.txt 域名表（O(L)）
+              if (matchDomain(host)) {{
+                  return DIRECT;
+              }}
+
+              // 4. 可选：对未命中 direct.txt 的域名执行 dnsResolve 后再匹配 lancidr + cncidr
+              if (ENABLE_DNS_RESOLVE && typeof dnsResolve === "function") {{
+                  try {{
+                      var resolved = dnsResolve(host);
+                      if (resolved && matchIP(resolved.toLowerCase())) {{
+                          return DIRECT;
+                      }}
+                  }} catch (e) {{}}
+              }}
+
+              return PROXY;
+          }}
+          """.lstrip("\n")
+
+          def main() -> int:
+              proxy_cfg = resolve_proxy_config()
+              pac_direct = os.environ.get("PAC_DIRECT", "DIRECT").strip() or "DIRECT"
+              bypass_local_hostnames = env_bool("BYPASS_LOCAL_HOSTNAMES", True)
+              enable_dns_resolve = env_bool("ENABLE_DNS_RESOLVE_FOR_CIDR", False)
+              force_update = env_bool("FORCE_UPDATE", False)
+              allow_builtin_lan = env_bool("ALLOW_BUILTIN_LANCIDR_FALLBACK", True)
+
+              rel_dir = normalize_rel_dir(os.environ.get("OUTPUT_DIR", "dist"))
+              out_dir = Path(rel_dir)
+              proxy_name = os.environ.get("PROXY_PAC_NAME", "proxy.pac").strip() or "proxy.pac"
+              direct_name = os.environ.get("DIRECT_PAC_NAME", "direct.pac").strip() or "direct.pac"
+              proxy_pac_path = out_dir / proxy_name
+              direct_pac_path = out_dir / direct_name
+
+              min_proxy = int(os.environ.get("MIN_PROXY_RULES", "100"))
+              min_direct = int(os.environ.get("MIN_DIRECT_RULES", "100"))
+              min_lancidr = int(os.environ.get("MIN_LANCIDR_RULES", "5"))
+              min_cncidr = int(os.environ.get("MIN_CNCIDR_RULES", "100"))
+
+              now_utc8 = datetime.datetime.now(
+                  datetime.timezone(datetime.timedelta(hours=8))
+              ).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+
+              degraded_notes: List[str] = []
+
+              # -------------------- 任务一：proxy.txt -> proxy.pac --------------------
+              extra_proxy = os.environ.get("EXTRA_PROXY_DOMAINS", "")
+
+              def parse_and_opt_proxy(raw_text: str) -> Tuple[Any, int, Dict[str, Any]]:
+                  buckets, raw_cnt, diag = parse_domain_rules(raw_text, extra_proxy)
+                  opt, pruned = optimize_domain_rules(buckets)
+                  final_cnt = sum(len(v) for v in opt.values())
+                  return (opt, raw_cnt, pruned), final_cnt, diag
+
+              (proxy_opt, proxy_raw_cnt, proxy_pruned), proxy_src, proxy_final_cnt, proxy_degraded = (
+                  load_ruleset_with_fallback(
+                      label="任务一 proxy.txt",
+                      urls=[
+                          os.environ.get("UPSTREAM_PROXY_URL", ""),
+                          os.environ.get("FALLBACK_PROXY_URL", ""),
+                          os.environ.get("BACKUP_PROXY_URL", ""),
+                      ],
+                      parser=parse_and_opt_proxy,
+                      min_rules=min_proxy,
+                      local_override=os.environ.get("LOCAL_PROXY_FILE"),
+                  )
+              )
+              if proxy_degraded:
+                  degraded_notes.append(f"`proxy.txt` 已自动降级使用备用源：`{proxy_src}`")
+
+              proxy_hash = hashlib.sha256(
+                  json.dumps(
+                      {
+                          "schema": "pac-v2.3-proxy",
+                          "proxy_cfg": proxy_cfg,
+                          "direct": pac_direct,
+                          "domains": proxy_opt,
+                      },
+                      separators=(",", ":"),
+                      sort_keys=True,
+                  ).encode("utf-8")
+              ).hexdigest()
+
+              proxy_changed = (
+                  force_update
+                  or (read_existing_hash(proxy_pac_path) != proxy_hash)
+                  or (not proxy_pac_path.is_file())
+              )
+              if proxy_changed:
+                  atomic_write(
+                      proxy_pac_path,
+                      render_proxy_pac(proxy_src, proxy_cfg, pac_direct, proxy_opt, proxy_hash, now_utc8),
+                  )
+
+              # -------------------- 任务二：lancidr + direct + cncidr -> direct.pac --------------------
+              extra_direct = os.environ.get("EXTRA_DIRECT_DOMAINS", "")
+
+              def parse_and_opt_direct(raw_text: str) -> Tuple[Any, int, Dict[str, Any]]:
+                  buckets, raw_cnt, diag = parse_domain_rules(raw_text, extra_direct)
+                  opt, pruned = optimize_domain_rules(buckets)
+                  final_cnt = sum(len(v) for v in opt.values())
+                  return (opt, raw_cnt, pruned), final_cnt, diag
+
+              (direct_opt, direct_raw_cnt, direct_pruned), direct_src, direct_final_cnt, direct_degraded = (
+                  load_ruleset_with_fallback(
+                      label="任务二 direct.txt",
+                      urls=[
+                          os.environ.get("UPSTREAM_DIRECT_URL", ""),
+                          os.environ.get("FALLBACK_DIRECT_URL", ""),
+                          os.environ.get("BACKUP_DIRECT_URL", ""),
+                      ],
+                      parser=parse_and_opt_direct,
+                      min_rules=min_direct,
+                      local_override=os.environ.get("LOCAL_DIRECT_FILE"),
+                  )
+              )
+              if direct_degraded:
+                  degraded_notes.append(f"`direct.txt` 已自动降级使用备用源：`{direct_src}`")
+
+              def parse_cidr_adapter(raw_text: str) -> Tuple[Any, int, Dict[str, Any]]:
+                  v4, v6, cnt, diag = parse_cidr_rules(raw_text)
+                  return (v4, v6), cnt, diag
+
+              (lan_v4, lan_v6), lan_src, lan_raw_cnt, lan_degraded = load_ruleset_with_fallback(
+                  label="任务二 lancidr.txt",
+                  urls=[
+                      os.environ.get("UPSTREAM_LANCIDR_URL", ""),
+                      os.environ.get("FALLBACK_LANCIDR_URL", ""),
+                      os.environ.get("BACKUP_LANCIDR_URL", ""),
+                      os.environ.get("GEOIP_LANCIDR_URL", ""),
+                      os.environ.get("GEOIP_LANCIDR_CDN_URL", ""),
+                  ],
+                  parser=parse_cidr_adapter,
+                  min_rules=min_lancidr,
+                  local_override=os.environ.get("LOCAL_LANCIDR_FILE"),
+                  builtin_fallback_text=BUILTIN_IANA_LANCIDR if allow_builtin_lan else None,
+                  builtin_fallback_label="builtin:iana-rfc-private-cidr",
+              )
+              if lan_degraded:
+                  degraded_notes.append(f"`lancidr.txt` 已自动降级使用备用源：`{lan_src}`")
+
+              (cn_v4, cn_v6), cn_src, cn_raw_cnt, cn_degraded = load_ruleset_with_fallback(
+                  label="任务二 cncidr.txt",
+                  urls=[
+                      os.environ.get("UPSTREAM_CNCIDR_URL", ""),
+                      os.environ.get("FALLBACK_CNCIDR_URL", ""),
+                      os.environ.get("BACKUP_CNCIDR_URL", ""),
+                      os.environ.get("GEOIP_CNCIDR_URL", ""),
+                      os.environ.get("GEOIP_CNCIDR_CDN_URL", ""),
+                  ],
+                  parser=parse_cidr_adapter,
+                  min_rules=min_cncidr,
+                  local_override=os.environ.get("LOCAL_CNCIDR_FILE"),
+              )
+              if cn_degraded:
+                  degraded_notes.append(f"`cncidr.txt` 已自动降级使用备用源：`{cn_src}`")
+
+              merged_v4 = merge_intervals(lan_v4 + cn_v4)
+              merged_v6 = merge_intervals(lan_v6 + cn_v6)
+              v4_encoded = encode_v4_ranges(merged_v4)
+              v6_encoded = encode_v6_ranges(merged_v6)
+
+              direct_hash = hashlib.sha256(
+                  json.dumps(
+                      {
+                          "schema": "pac-v2.3-direct",
+                          "proxy_cfg": proxy_cfg,
+                          "direct": pac_direct,
+                          "bypass_local_hostnames": bypass_local_hostnames,
+                          "enable_dns_resolve": enable_dns_resolve,
+                          "domains": direct_opt,
+                          "v4": v4_encoded,
+                          "v6": v6_encoded,
+                      },
+                      separators=(",", ":"),
+                      sort_keys=True,
+                  ).encode("utf-8")
+              ).hexdigest()
+
+              direct_changed = (
+                  force_update
+                  or (read_existing_hash(direct_pac_path) != direct_hash)
+                  or (not direct_pac_path.is_file())
+              )
+              if direct_changed:
+                  atomic_write(
+                      direct_pac_path,
+                      render_direct_pac(
+                          [lan_src, direct_src, cn_src],
+                          proxy_cfg,
+                          pac_direct,
+                          bypass_local_hostnames,
+                          enable_dns_resolve,
+                          direct_opt,
+                          v4_encoded,
+                          len(merged_v4),
+                          v6_encoded,
+                          len(merged_v6),
+                          direct_hash,
+                          now_utc8,
+                      ),
+                  )
+
+              # -------------------- 生成构建报告（供 Summary 与 Release 说明复用） --------------------
+              p_kb = round(proxy_pac_path.stat().st_size / 1024.0, 2)
+              d_kb = round(direct_pac_path.stat().st_size / 1024.0, 2)
+              repo = os.environ.get("GITHUB_REPOSITORY", "<owner>/<repo>")
+              branch = os.environ.get("GITHUB_REF_NAME", "main")
+              rel_tag = os.environ.get("RELEASE_TAG", "latest")
+
+              summary_lines = [
+                  f"### PAC 自动构建报告（{now_utc8}）",
+                  "",
+                  "| 任务 | 输出文件 | 分流逻辑 | 域名规则（原 → 优） | IP CIDR（原 → 合并） | 文件体积 | 哈希 | 状态 |",
+                  "| :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |",
+                  f"| 任务一 | `{proxy_name}` | 命中代理 / 其余直连 | {proxy_raw_cnt} → {proxy_final_cnt}（裁剪 {proxy_pruned}） | - | {p_kb} KB | `{proxy_hash[:12]}` | {'已更新' if proxy_changed else '无变化'} |",
+                  f"| 任务二 | `{direct_name}` | 3 份规则直连 / 其余代理 | {direct_raw_cnt} → {direct_final_cnt}（裁剪 {direct_pruned}） | LAN {lan_raw_cnt} + CN {cn_raw_cnt} → v4:{len(merged_v4)} / v6:{len(merged_v6)} | {d_kb} KB | `{direct_hash[:12]}` | {'已更新' if direct_changed else '无变化'} |",
+                  "",
+                  f"- **上游仓库**: [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)（含多级镜像与 `Loyalsoldier/geoip` 容灾）",
+                  f"- **生效代理配置**: `{proxy_cfg['effective']}`（协议 `{proxy_cfg['type']}` / 地址 `{proxy_cfg['host']}` / 端口 `{proxy_cfg['port']}`）",
+                  f"- **`direct.pac` 本地主机名直连**: `{bypass_local_hostnames}` | **`dnsResolve` 匹配 CIDR**: `{enable_dns_resolve}`",
+                  f"- **本次生效规则源**: `proxy`=`{proxy_src}` | `direct`=`{direct_src}` | `lancidr`=`{lan_src}` | `cncidr`=`{cn_src}`",
+              ]
+              if degraded_notes:
+                  summary_lines.append("")
+                  summary_lines.append("> **容灾降级提醒**")
+                  for note in degraded_notes:
+                      summary_lines.append(f"> - {note}")
+
+              summary_lines.extend(
+                  [
+                      "",
+                      "#### 订阅地址",
+                      f"- **Release 直链 (`proxy.pac`)**: `https://github.com/{repo}/releases/download/{rel_tag}/{proxy_name}`",
+                      f"- **Release 直链 (`direct.pac`)**: `https://github.com/{repo}/releases/download/{rel_tag}/{direct_name}`",
+                      f"- **jsDelivr CDN (`proxy.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{rel_dir}/{proxy_name}`",
+                      f"- **jsDelivr CDN (`direct.pac`)**: `https://cdn.jsdelivr.net/gh/{repo}@{branch}/{rel_dir}/{direct_name}`",
+                  ]
+              )
+              report = "\n".join(summary_lines)
+              print(report)
+
+              report_file = os.environ.get("REPORT_FILE")
+              if report_file:
+                  Path(report_file).write_text(report + "\n", encoding="utf-8")
+
+              summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_file:
+                  with open(summary_file, "a", encoding="utf-8") as f:
+                      f.write(report + "\n")
+              return 0
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+
+      - name: 自动化校验两份 PAC 的语法与路由逻辑
+        run: |
+          node - << 'JSEOF'
+          "use strict";
+          const fs = require("fs");
+          const vm = require("vm");
+          const assert = require("assert");
+
+          const rawOutDir = (process.env.OUTPUT_DIR || "dist").trim().replace(/^\.\//, "").replace(/^\/+|\/+$/g, "") || "dist";
+          const proxyPath = `${rawOutDir}/${process.env.PROXY_PAC_NAME || "proxy.pac"}`;
+          const directPath = `${rawOutDir}/${process.env.DIRECT_PAC_NAME || "direct.pac"}`;
+          const expectedDirect = (process.env.PAC_DIRECT || "DIRECT").trim() || "DIRECT";
+
+          function loadPac(filePath, extraGlobals) {
+              const code = fs.readFileSync(filePath, "utf8");
+              const ctx = Object.assign({ Object, RegExp, parseInt, String, Math }, extraGlobals || {});
+              vm.createContext(ctx);
+              vm.runInContext(code, ctx, { filename: filePath, timeout: 5000 });
+              assert.strictEqual(typeof ctx.FindProxyForURL, "function", `${filePath}: 缺少 FindProxyForURL`);
+              return ctx;
+          }
+
+          function check(name, ctx, cases) {
+              for (const [host, expected] of cases) {
+                  const actual = ctx.FindProxyForURL(`https://${host}/`, host);
+                  assert.strictEqual(actual, expected, `[${name}] host="${host}" 期望 "${expected}"，实际 "${actual}"`);
+              }
+              console.log(`[PASS] ${name}: 通过 ${cases.length} 项断言`);
+          }
+
+          const proxyCtx = loadPac(proxyPath);
+          const directCtx = loadPac(directPath);
+          const P = proxyCtx.PROXY;
+          const D = proxyCtx.DIRECT;
+
+          assert.ok(P && typeof P === "string", "PROXY 变量无效");
+          assert.strictEqual(P, directCtx.PROXY, "两份 PAC 的 PROXY 返回值不一致");
+          assert.strictEqual(D, expectedDirect, `DIRECT 必须为 ${expectedDirect}`);
+          console.log(`[INFO] 生效代理返回值: ${P}`);
+
+          // 任务一：proxy.pac 校验（命中 proxy.txt 走代理，其余直连）
+          check("proxy.pac", proxyCtx, [
+              ["google.com", P],
+              ["www.google.com", P],
+              ["GOOGLE.COM.", P],
+              ["GOOGLE.COM.:443", P],
+              ["github.com", P],
+              ["baidu.com", D],
+              ["localhost", D],
+              ["192.168.1.1", D],
+              ["192.168.1.1:8080", D],
+              ["[::1]:8080", D],
+              ["114.114.114.114", D],
+              ["unlisted-test-domain-9999.invalid", D],
+              ["constructor", D],
+              ["", D],
+          ]);
+
+          // 任务二：direct.pac 校验（lancidr + direct + cncidr 均直连，其余走代理）
+          check("direct.pac", directCtx, [
+              ["baidu.com", D],
+              ["www.baidu.com", D],
+              ["BAIDU.COM.:443", D],
+              ["qq.com", D],
+              ["127.0.0.1", D],
+              ["10.0.0.1", D],
+              ["172.16.0.1", D],
+              ["192.168.9.1", D],
+              ["192.168.9.1:8080", D],
+              ["100.64.0.1", D],
+              ["[::1]", D],
+              ["[::1]:8080", D],
+              ["[fe80::1%eth0]", D],
+              ["[fe80::1%eth0]:8443", D],
+              ["[fd00::1]", D],
+              ["[::ffff:192.168.9.1]", D],
+              ["223.5.5.5", D],
+              ["114.114.114.114", D],
+              ["8.8.8.8", P],
+              ["1.1.1.1", P],
+              ["[::ffff:8.8.8.8]", P],
+              ["[2001:4860:4860::8888]", P],
+              ["unlisted-test-domain-9999.invalid", P],
+              ["", P],
+          ]);
+
+          // 额外验证 direct.pac 的 dnsResolve 回调路径（模拟开启 ENABLE_DNS_RESOLVE）
+          const dnsCtx = loadPac(directPath, {
+              dnsResolve(h) {
+                  if (h === "lan-only.example.test") return "192.168.9.10";
+                  if (h === "cn-only.example.test") return "223.5.5.5";
+                  return "8.8.8.8";
+              },
+          });
+          dnsCtx.ENABLE_DNS_RESOLVE = true;
+          check("direct.pac(dnsResolve)", dnsCtx, [
+              ["lan-only.example.test", D],
+              ["cn-only.example.test", D],
+              ["overseas.example.test", P],
+          ]);
+          JSEOF
+
+      - name: 检测产物变更并推送到仓库 dist 目录
+        id: git_commit
+        run: |
+          REL_DIR="${OUTPUT_DIR#./}"
+          REL_DIR="${REL_DIR#/}"
+          REL_DIR="${REL_DIR%/}"
+          REL_DIR="${REL_DIR:-dist}"
+
+          git add -- "${REL_DIR}/${PROXY_PAC_NAME}" "${REL_DIR}/${DIRECT_PAC_NAME}"
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "${REL_DIR} 目录下两份 PAC 内容无实质变化，跳过代码提交。"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          TIMESTAMP=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S UTC+8')
+          git commit -m "chore(pac): auto-update proxy.pac & direct.pac (${TIMESTAMP})"
+
+          for i in 1 2 3; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then
+              echo "::error::git push 重试 3 次后仍失败"
+              exit 1
+            fi
+            echo "::warning::git push 遇到远端新提交，正在执行第 ${i} 次拉取变基重试..."
+            git fetch origin "${GITHUB_REF_NAME}"
+            git rebase "origin/${GITHUB_REF_NAME}"
+          done
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 发布或更新 GitHub Release（内置 gh CLI，零 Node 弃用警告）
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANGED: ${{ steps.git_commit.outputs.changed }}
+          FORCE_UPDATE: ${{ inputs.force_update || false }}
+        run: |
+          REL_DIR="${OUTPUT_DIR#./}"
+          REL_DIR="${REL_DIR#/}"
+          REL_DIR="${REL_DIR%/}"
+          REL_DIR="${REL_DIR:-dist}"
+
+          TAG="${RELEASE_TAG}"
+          PROXY_FILE="${REL_DIR}/${PROXY_PAC_NAME}"
+          DIRECT_FILE="${REL_DIR}/${DIRECT_PAC_NAME}"
+          TIMESTAMP=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S UTC+8')
+          TITLE="PAC Rules (${TIMESTAMP})"
+
+          RELEASE_EXISTS="false"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          fi
+
+          if [ "${RELEASE_EXISTS}" = "true" ] && [ "${CHANGED}" != "true" ] && [ "${FORCE_UPDATE}" != "true" ]; then
+            echo "Release (${TAG}) 已存在且本次规则无变化，跳过重复发布。"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "${TAG}"
+          git push -f origin "refs/tags/${TAG}"
+
+          if [ "${RELEASE_EXISTS}" = "true" ]; then
+            gh release upload "${TAG}" "${PROXY_FILE}" "${DIRECT_FILE}" --clobber
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file "${REPORT_FILE}" --latest
+            echo "已更新现有 Release: ${TAG}"
+          else
+            gh release create "${TAG}" "${PROXY_FILE}" "${DIRECT_FILE}" \
+              --title "${TITLE}" \
+              --notes-file "${REPORT_FILE}" \
+              --latest
+            echo "已创建新 Release: ${TAG}"
+          fi
+
+      - name: 刷新 jsDelivr CDN 缓存（best-effort，可选）
+        if: steps.git_commit.outputs.changed == 'true' && env.PURGE_JSDELIVR == 'true'
+        continue-on-error: true
+        run: |
+          REL_DIR="${OUTPUT_DIR#./}"
+          REL_DIR="${REL_DIR#/}"
+          REL_DIR="${REL_DIR%/}"
+          REL_DIR="${REL_DIR:-dist}"
+          BRANCH="${GITHUB_REF_NAME}"
+
+          for FILE in "${PROXY_PAC_NAME}" "${DIRECT_PAC_NAME}"; do
+            PURGE_URL="https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@${BRANCH}/${REL_DIR}/${FILE}"
+            echo "Purging: ${PURGE_URL}"
+            HTTP_CODE=$(curl -sS -o "${RUNNER_TEMP}/jsdelivr_purge.out" -w '%{http_code}' --retry 2 --max-time 15 "${PURGE_URL}" || echo "000")
+            echo "HTTP ${HTTP_CODE}: $(head -c 200 "${RUNNER_TEMP}/jsdelivr_purge.out" 2>/dev/null || true)"
+          done
