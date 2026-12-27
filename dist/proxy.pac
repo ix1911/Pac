@@ -1,8 +1,8 @@
 // ============================================================================
 // Auto-generated PAC File - 任务一：代理域名名单模式（命中走代理，其余直连）
 // Upstream:   https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt
-// Rule-Hash:  fbe1104b86f61b2690d780b279d601a54b1acd42e491f8ac5c4d0578b77f1abf
-// Updated-At: 2026-12-27 19:32:22 UTC+8
+// Rule-Hash:  1311e35ef00dec6b8d5f47e08f1f96dca101e9d45c7af96b32c1f9b3e6474ff9
+// Updated-At: 2026-12-27 19:59:46 UTC+8
 // Rules:      total=26791 (suffix=26689, exact=102, subonly=0, wildcard=0)
 // Strategy:   HIT proxy.txt -> PROXY | MISS -> DIRECT
 // ============================================================================
@@ -50,15 +50,18 @@ var HAS_WILDCARD = false;
 function normalizeHost(host) {
     if (!host) { return ""; }
     host = host.toLowerCase();
-    if (host.charCodeAt(0) === 91 && host.charCodeAt(host.length - 1) === 93) {
-        host = host.slice(1, -1);
-    }
-    while (host.length > 0 && host.charCodeAt(host.length - 1) === 46) {
-        host = host.slice(0, -1);
+    if (host.charCodeAt(0) === 91) {
+        var closeIdx = host.indexOf("]");
+        if (closeIdx !== -1) {
+            host = host.slice(1, closeIdx);
+        }
     }
     var firstColon = host.indexOf(":");
     if (firstColon !== -1 && host.indexOf(":", firstColon + 1) === -1) {
         host = host.slice(0, firstColon);
+    }
+    while (host.length > 0 && host.charCodeAt(host.length - 1) === 46) {
+        host = host.slice(0, -1);
     }
     return host;
 }
@@ -102,7 +105,7 @@ function FindProxyForURL(url, host) {
     if (!host) {
         return DIRECT;
     }
-    // 局域网纯主机名与 IP 字面量直接放行直连
+    // 局域网纯主机名与 IPv6 字面量直接放行直连
     if (host.indexOf(".") === -1 || host.indexOf(":") !== -1) {
         return DIRECT;
     }

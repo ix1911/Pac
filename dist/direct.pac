@@ -1,8 +1,8 @@
 // ============================================================================
 // Auto-generated PAC File - 任务二：直连名单模式（lancidr + direct + cncidr 均直连，其余走代理）
 // Upstreams:  https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/lancidr.txt, https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt, https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/cncidr.txt
-// Rule-Hash:  33f11e5fafe39233d6a1f4fe943552e254f6fa15b1dc593c03c7cb4127b6f87c
-// Updated-At: 2026-12-25 10:57:53 UTC+8
+// Rule-Hash:  1ce835cf46424a4202a957cd13a45b29115fc904bd1d56efc496abef17ba4307
+// Updated-At: 2026-12-27 19:59:46 UTC+8
 // Rules:      domains=108056 (suffix=108050, exact=6, subonly=0, wildcard=0) | merged_ipv4=2812 | merged_ipv6=886
 // Strategy:   HIT (lancidr | direct | cncidr) -> DIRECT | MISS -> PROXY
 // Options:    BypassLocalHostnames=true | DnsResolveForCidr=false
@@ -146,7 +146,7 @@ function expandIPv6Hex(ip) {
     if (tail.indexOf(".") !== -1) {
         var v4Int = parseIPv4Int(tail);
         if (v4Int === -1) { return null; }
-        var hi16 = ((v4Int / 65536) | 0).toString(16);
+        var hi16 = Math.floor(v4Int / 65536).toString(16);
         var lo16 = (v4Int % 65536).toString(16);
         ip = ip.slice(0, lastColon + 1) + hi16 + ":" + lo16;
     }
@@ -214,15 +214,18 @@ function isLocalHostname(host) {
 function normalizeHost(host) {
     if (!host) { return ""; }
     host = host.toLowerCase();
-    if (host.charCodeAt(0) === 91 && host.charCodeAt(host.length - 1) === 93) {
-        host = host.slice(1, -1);
-    }
-    while (host.length > 0 && host.charCodeAt(host.length - 1) === 46) {
-        host = host.slice(0, -1);
+    if (host.charCodeAt(0) === 91) {
+        var closeIdx = host.indexOf("]");
+        if (closeIdx !== -1) {
+            host = host.slice(1, closeIdx);
+        }
     }
     var firstColon = host.indexOf(":");
     if (firstColon !== -1 && host.indexOf(":", firstColon + 1) === -1) {
         host = host.slice(0, firstColon);
+    }
+    while (host.length > 0 && host.charCodeAt(host.length - 1) === 46) {
+        host = host.slice(0, -1);
     }
     return host;
 }
